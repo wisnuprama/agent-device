@@ -970,6 +970,22 @@ These reasons can come from more than one command.
 | --- | --- |
 | `provider-runtime-interactor-missing` | The selected provider owns this operation but exposes no bound interactor for it. |
 
+### Ios simulator native
+
+| Reason | Meaning |
+| --- | --- |
+| `idb_companion_not_found` | No `idb_companion` executable could be found, so the native backend is unavailable. |
+| `idb_companion_override_missing` | The configured companion override names no executable file. |
+| `idb_companion_start_failed` | The companion started but reported no usable gRPC endpoint, or exited while starting. |
+| `idb_companion_unavailable` | The companion process or its gRPC session is not available for this request. |
+| `idb_grpc_error` | The companion answered with a non-zero gRPC status. |
+| `idb_protocol_error` | The gRPC frames, protobuf payload, or response headers broke the wire protocol. |
+| `idb_request_timeout` | The companion did not answer within the request budget. |
+| `idb_operation_unsupported` | The companion cannot perform the requested operation for this target. |
+| `human_has_control` | A human holds the simulator lease, so an agent mutation must not run. |
+| `human_handoff_observation_required` | A human handoff needs one fresh observation before agent mutations can resume. |
+| `idb_stream_closed` | The gRPC call or its response stream closed before the exchange completed. |
+
 ### Leases
 
 | Reason | Meaning |

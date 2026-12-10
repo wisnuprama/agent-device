@@ -365,7 +365,7 @@ test('an already canceled request never reaches the probe', async () => {
 
   assert.equal(probe.stateReads.length, 0, 'a canceled request must not query the device');
   assert.equal(probe.boots, 0);
-  assert.equal(probe.captureAttempts, 1);
+  assert.equal(probe.captureAttempts, 0);
   assert.equal(probe.runnerCaptures, 0);
   assert.equal(probe.error, cancellation, 'the cancellation stays the reported failure');
 });

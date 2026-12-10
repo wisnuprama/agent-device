@@ -91,6 +91,10 @@
       "types": "./src/simulator-boot.ts",
       "default": "./src/simulator-boot.ts"
     },
+    "./simulator-native": {
+      "types": "./src/simulator-native-facade.ts",
+      "default": "./src/simulator-native-facade.ts"
+    },
     "./tool-provider": {
       "types": "./src/tool-provider-facade.ts",
       "default": "./src/tool-provider-facade.ts"

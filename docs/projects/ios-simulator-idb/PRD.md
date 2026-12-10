@@ -1,0 +1,54 @@
+# PRD: Fast iOS Simulator Control via Bundled `idb_companion`
+
+**Status:** In Progress (Implementation Wave 1)  
+**Branch:** `perf/ios-simulator-control`  
+**Distribution Target:** Shopeenator desktop app (Tauri + Rust + Bun single-file executable) and standard `agent-device` CLI / MCP / SDK.
+
+## 1. Problem Statement
+
+Current local iOS Simulator control in `agent-device` has high per-action and display overhead compared to Claude Desktop's `claude-ios-sim` native sidecar:
+
+- **Screenshots** spawn `xcrun simctl io <udid> screenshot` per capture (~250 to 600 ms). Shopeenator's Live Device preview polls PNG screenshots every 700 ms (~1.4 fps ceiling).
+- **Interactions** (tap, double-tap, press series, long press, swipe, drag, pinch, home, rotate) route through the XCTest runner (`xcodebuild`), paying 3 to 10 s cold start, `uptime` preflights, and XCTest main-thread dispatch overhead.
+- **Screen recording** spawns `xcrun simctl io <udid> recordVideo`, which contends with CoreSimulator's exclusive recorder lock.
+- **Human and agent sharing** lacks a transport-level lease state machine to prevent overlapping pointer or keyboard mutations.
+
+## 2. Goals
+
+1. **Pre-warmed persistent native control:** Keep one `idb_companion` sidecar warm per local iOS Simulator across commands, pre-warmed during `keepHot` and `open`.
+2. **Fast screenshots:** Capture simulator screenshots directly via `idb_companion` framebuffer with zero `simctl` subprocess on the hot path.
+3. **Smooth live display feed:** Provide a continuous `H264` / `MJPEG` video stream API with `setFramesWanted` backpressure and clean stop/idle cleanup (target 45 to 60 fps in Shopeenator Live Device UI).
+4. **Low-latency HID interactions:** Route coordinate taps, press series, long press, swipe, drag, pinch, home, app switcher, lock screen, shake, orientation, and ASCII `HIDText` through persistent `idb_companion` HID.
+5. **Native video recording:** Support `.mp4` recording through `idb_companion` `/idb.CompanionService/record` without holding `simctl recordVideo`'s lock.
+6. **Human and agent control arbitration:** Enforce explicit `agent` / `human` / `handoff` lease states per UDID with typed `human_has_control` refusals and fresh-observation enforcement on resume.
+7. **Bun single-file executable and Tauri compatibility:** Zero Python runtime, zero native C++ gRPC addons, zero runtime `.proto` file reads, and automatic binary lookup beside compiled executables.
+8. **Zero semantic regressions:** Preserve `agent-device` selectors, refs, ADR 0011 guarantees, existing `apple/snapshot-bridge` AX snapshots (ADR 0004 / ADR 0038), physical devices, tvOS, macOS, and typed fallbacks to `simctl` and XCTest.
+
+## 3. Non-Goals
+
+- Do not maintain custom reverse-engineered Objective-C CoreSimulator or Indigo HID structs; delegate Apple private framework maintenance to Meta's MIT-licensed `idb_companion`.
+- Do not replace `apple/snapshot-bridge` for regular or raw Simulator AX snapshots.
+- Do not remove the XCTest runner or `simctl` fallback paths.
+- Do not change public CLI command names, MCP tool contracts, or ADR 0011 pre-dispatch guards.
+
+## 4. Configuration Surface
+
+| Environment Variable | Values | Default | Behavior |
+| --- | --- | --- | --- |
+| `AGENT_DEVICE_IOS_SIMULATOR_BACKEND` | `auto`, `idb`, `xctest` | `auto` | `auto` uses `idb_companion` when present on local iPhone/iPad Simulators with transparent fallback. `idb` explicitly selects `idb_companion` (with semantic XCTest fallback). `xctest` disables `idb_companion`. |
+| `AGENT_DEVICE_IDB_COMPANION_BIN` | Absolute path | Unset | Explicit path to bundled `idb_companion` executable (used by Shopeenator Tauri/Rust). Missing path fails with `TOOL_MISSING`. |
+| `AGENT_DEVICE_IDB_TRANSPORT` | `auto`, `tcp`, `uds` | `auto` | `auto` selects loopback `tcp` (`127.0.0.1:0`) under Bun and `uds` (`--grpc-domain-sock`) under Node.js. |
+
+## 5. Acceptance Criteria
+
+### Linux Host (Implemented and Verified Now)
+- Complete pure-TypeScript protobuf v3 + `node:http2` gRPC client matching Meta `facebook/idb/main/proto/idb.proto`.
+- Complete companion manager, binary discovery (Bun `$bunfs`-safe), live stream controller, control arbitrator, native recording helper, interactor adapter, screenshot fast path, pre-warming, and shutdown wiring.
+- Real `node:http2` mock `idb_companion` harness in Vitest testing both TCP and UDS transports, all RPCs, stream backpressure, crash recovery, arbitration refusals, and XCTest fallback safety (`dispatched: 'no'` vs `'unknown'`).
+- TypeScript typecheck, `oxlint`, `oxfmt`, `check:layering`, `tsdown` build, and ADR citation guard all pass.
+- Independent DeepSeek V4.1 Flash code review completed and all findings fixed.
+
+### Mac Host (Deferred Verification Checklist)
+- Stage bundled `idb_companion` with `scripts/bundle-idb-companion.sh` and verify `bun build --compile` executable resolves it cleanly.
+- Measure first-frame latency (< 2 s), sustained live stream rate (45 to 60 fps during animation), idle CPU restoration on stream stop, screenshot latency vs `simctl`, and median touch-to-pixel latency (< 150 ms).
+- Run differential tests comparing `AGENT_DEVICE_IOS_SIMULATOR_BACKEND=idb` vs `xctest` on the same arm64 Mac, Xcode, app, and interaction trace (including foldable iPhone Duo display handling and scoped `--ios-simulator-device-set`).

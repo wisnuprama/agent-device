@@ -1,0 +1,493 @@
+import type { DeviceRotation } from '@agent-device/contracts/device';
+import type { GesturePlan } from '@agent-device/contracts/gesture-plan-types';
+import type {
+  Interactor,
+  PressPointOptions,
+  RunnerContext,
+} from '@agent-device/contracts/interactor-types';
+import { singlePointerPlanEndpoints } from '@agent-device/gestures/gesture-plan';
+import { emitDiagnostic } from '@agent-device/host-kit/diagnostics';
+import type { DeviceInfo } from '@agent-device/kernel/device';
+import { AppError, createRequestCanceledError } from '@agent-device/kernel/errors';
+import type { Point } from '@agent-device/kernel/snapshot';
+import type { EnvMap } from '@agent-device/kernel/source-value';
+
+import { isAppleFoldableSimulator } from '../foldable/orientation.ts';
+import { getSharedSimulatorNativeController, type SimulatorNativeController } from './index.ts';
+import {
+  SIMULATOR_NATIVE_REASONS,
+  isSafeToFallbackToXctest,
+  simulatorNativeError,
+} from './errors.ts';
+import type { IdbSimulatorClient } from './idb-client.ts';
+import {
+  IDB_HID_ORIENTATIONS,
+  IDB_POSTURE_CONFIRMATIONS,
+  type IdbHidOrientationType,
+} from './idb-proto.ts';
+
+/** The pointer may drift this far (px) from the straight line before a swipe stops being linear. */
+const LINEAR_PATH_TOLERANCE_PX = 2;
+
+/** A gesture whose end time differs from its last sample by more than this holds at its end. */
+const TIMELINE_TOLERANCE_MS = 1;
+
+/** A pinch whose center moves further than this (px) is a two-finger pan, not a pinch. */
+const PINCH_CENTER_DRIFT_PX = 2;
+
+/** The smallest span (px) a swipe direction or a pinch ratio can be read from. */
+const MIN_SPAN_PX = 1;
+
+/** The hold a long press without its own duration uses, matching the XCTest runner's default. */
+const DEFAULT_IOS_LONG_PRESS_MS = 800;
+
+/**
+ * Interactor methods that change the device and have no native route. Each runs on `base` under
+ * the control lease, so a human holding the simulator refuses it before anything is dispatched.
+ */
+const ARBITRATED_BASE_METHODS = [
+  'open',
+  'openDevice',
+  'close',
+  'tapRef',
+  'fillRef',
+  'alternateClick',
+  'actionButton',
+  'writeClipboard',
+  'setSetting',
+  'acceptAlert',
+  'dismissAlert',
+  'unlockOrientation',
+  'volumeUp',
+  'volumeDown',
+  'power',
+  'mute',
+  'sleep',
+  'wake',
+  'mediaPlayPause',
+  'mediaNext',
+  'mediaPrevious',
+  'mediaRewind',
+  'mediaFastForward',
+  'tvRemote',
+] as const satisfies readonly (keyof Interactor)[];
+
+const NATIVE_ORIENTATIONS: Readonly<Record<DeviceRotation, IdbHidOrientationType>> = {
+  portrait: IDB_HID_ORIENTATIONS.PORTRAIT,
+  'portrait-upside-down': IDB_HID_ORIENTATIONS.PORTRAIT_UPSIDE_DOWN,
+  'landscape-left': IDB_HID_ORIENTATIONS.LANDSCAPE_LEFT,
+  'landscape-right': IDB_HID_ORIENTATIONS.LANDSCAPE_RIGHT,
+};
+
+type PointerResult = Record<string, unknown> | void;
+
+type NativeMutationOptions = Readonly<{
+  /** Answers true when this call must stay on the base path; it runs inside the lease. */
+  skipNative?: () => Promise<boolean>;
+}>;
+
+/**
+ * Wraps `base` so a local iPhone or iPad simulator serves taps, presses, swipes, pinches,
+ * hardware buttons, lock, shake, and rotation through the bundled `idb_companion`. Typing stays on
+ * `base`, which confirms the focused text input. Every mutation runs under the control lease, so a
+ * human holding the simulator refuses the call before anything is dispatched. A native attempt
+ * falls back to `base` only when it proved it reached nothing and the companion was unavailable
+ * (see `isSafeToFallbackToXctest`); an attempt that may have landed, a canceled one, or one a
+ * human interrupted is never replayed (ADR 0005, ADR 0011). Any device the controller cannot
+ * serve gets `base` itself.
+ */
+export function iosSimulatorNativeInteractor(
+  base: Interactor,
+  device: DeviceInfo,
+  ctx: RunnerContext,
+  env: Readonly<EnvMap>,
+  options: { controller?: SimulatorNativeController } = {},
+): Interactor {
+  const controller = options.controller ?? getSharedSimulatorNativeController(env);
+  if (!controller.isEligible(device)) return base;
+  const { arbitrator } = controller;
+
+  /** Runs `task` on `base` under the control lease, with no native dispatch. */
+  const withArbitratedBase = async <T>(task: () => Promise<T>): Promise<T> =>
+    await arbitrator.runAgentMutation(device.id, async () => await task(), {
+      signal: ctx.signal,
+    });
+
+  /**
+   * Refuses the XCTest fallback when the request was canceled or a human took or held control
+   * while the native attempt ran, so neither ever falls through to a second dispatch path.
+   */
+  const assertFallbackAllowed = (leaseSignal: AbortSignal): void => {
+    if (leaseSignal.aborted) throw abortError(leaseSignal);
+    const lease = arbitrator.getLease(device.id);
+    if (lease.state !== 'agent' || lease.requiresFreshObservation) {
+      arbitrator.assertAgentCanMutate(device.id);
+    }
+  };
+
+  const withNativeMutation = async <T>(
+    action: string,
+    nativeFn: (client: IdbSimulatorClient, signal: AbortSignal) => Promise<T>,
+    fallbackFn: () => Promise<T>,
+    mutationOptions: NativeMutationOptions = {},
+  ): Promise<T> =>
+    await arbitrator.runAgentMutation(
+      device.id,
+      async (leaseSignal) => {
+        const fallback = async (): Promise<T> => {
+          assertFallbackAllowed(leaseSignal);
+          return await fallbackFn();
+        };
+        if (mutationOptions.skipNative && (await mutationOptions.skipNative())) {
+          return await fallback();
+        }
+        const client = await controller.tryGetClient(device, { signal: leaseSignal });
+        if (client === undefined) return await fallback();
+        try {
+          return await nativeFn(client, leaseSignal);
+        } catch (error) {
+          if (leaseSignal.aborted) throw interruptedWrite(error, leaseSignal);
+          if (!isSafeToFallbackToXctest(error)) throw error;
+          emitDiagnostic({
+            level: 'debug',
+            phase: 'ios_simulator_native_fallback',
+            data: { action, deviceId: device.id, reason: describeReason(error) },
+          });
+          return await fallback();
+        }
+      },
+      { signal: ctx.signal },
+    );
+
+  const isFoldable = async () => await isAppleFoldableSimulator(device, ctx.signal);
+  const unlessFoldable: NativeMutationOptions = { skipNative: isFoldable };
+
+  const nativePress = async (point: Point, pressOptions: PressPointOptions) =>
+    await withNativeMutation<PointerResult>(
+      'pressPoint',
+      async (client, signal) => {
+        if (pressOptions.count === 1 && !pressOptions.doubleTap) {
+          if (pressOptions.holdMs > 0) {
+            await client.longPress(point.x, point.y, pressOptions.holdMs, { signal });
+          } else {
+            await client.tap(point.x, point.y, { signal });
+          }
+          return {};
+        }
+        await client.pressSeries(point.x, point.y, {
+          count: pressOptions.count,
+          holdMs: pressOptions.holdMs,
+          intervalMs: pressOptions.intervalMs,
+          doubleTap: pressOptions.doubleTap,
+          signal,
+        });
+        return {};
+      },
+      async () => await base.pressPoint!(point, pressOptions),
+    );
+
+  const nativeGesture = async (plan: GesturePlan) => {
+    const route = planNativeGesture(plan);
+    if (route === undefined) {
+      return await withArbitratedBase(async () => await base.performGesture!(plan));
+    }
+    return await withNativeMutation<PointerResult>(
+      'performGesture',
+      async (client, signal) => {
+        if (route.kind === 'swipe') {
+          await client.swipe(route.from, route.to, { durationMs: plan.durationMs, signal });
+        } else {
+          await client.pinch(route.center, route.scale, {
+            durationMs: plan.durationMs,
+            radius: route.radius,
+            signal,
+          });
+        }
+        return {};
+      },
+      async () => await base.performGesture!(plan),
+      unlessFoldable,
+    );
+  };
+
+  const interactor: Interactor = {
+    ...base,
+    tap: async (x, y) =>
+      await withNativeMutation<PointerResult>(
+        'tap',
+        async (client, signal) => {
+          await client.tap(x, y, { signal });
+          return {};
+        },
+        async () => await base.tap(x, y),
+      ),
+    focus: async (x, y) =>
+      await withNativeMutation<PointerResult>(
+        'focus',
+        async (client, signal) => {
+          await client.tap(x, y, { signal });
+          return {};
+        },
+        async () => await base.focus(x, y),
+      ),
+    // The runner confirms the focused text input (`TextEntryFocusNotConfirmed`, `textEntryRoute`);
+    // companion HID text cannot, so it could succeed with no field focused.
+    type: async (text, delayMs) =>
+      await withArbitratedBase(async () => await base.type(text, delayMs)),
+    fill: async (...args) => await withArbitratedBase(async () => await base.fill(...args)),
+    scroll: async (...args) => await withArbitratedBase(async () => await base.scroll(...args)),
+    back: async (...args) => await withArbitratedBase(async () => await base.back(...args)),
+    setOrientation: async (orientation) =>
+      await withNativeMutation(
+        'setOrientation',
+        async (client, signal) => {
+          const response = await client.setOrientation(NATIVE_ORIENTATIONS[orientation], {
+            confirm: true,
+            signal,
+          });
+          if (response.confirmation !== IDB_POSTURE_CONFIRMATIONS.APPLIED) {
+            throw unconfirmedError(device, 'orientation', orientation);
+          }
+          return { orientation };
+        },
+        async () => await base.setOrientation(orientation),
+        unlessFoldable,
+      ),
+    snapshot: async (snapshotOptions) => {
+      const startedGeneration = arbitrator.beginObservation(device.id);
+      const result = await base.snapshot(snapshotOptions);
+      arbitrator.recordFreshObservation(device.id, startedGeneration);
+      return result;
+    },
+    screenshot: async (outPath, screenshotOptions) => {
+      const startedGeneration = arbitrator.beginObservation(device.id);
+      const result = await base.screenshot(outPath, screenshotOptions);
+      arbitrator.recordFreshObservation(device.id, startedGeneration);
+      return result;
+    },
+  };
+
+  for (const method of ARBITRATED_BASE_METHODS) {
+    const baseMethod = base[method] as ((...args: unknown[]) => Promise<unknown>) | undefined;
+    if (typeof baseMethod !== 'function') continue;
+    const bound = baseMethod.bind(base);
+    (interactor as Record<string, unknown>)[method] = async (...args: unknown[]) =>
+      await withArbitratedBase(async () => await bound(...args));
+  }
+
+  if (base.tapElementSelector) {
+    const tapElementSelector = base.tapElementSelector.bind(base);
+    interactor.tapElementSelector = async (selector) =>
+      await withArbitratedBase(async () => await tapElementSelector(selector));
+  }
+  if (base.pressPoint) {
+    const basePressPoint = base.pressPoint.bind(base);
+    interactor.pressPoint = async (point, pressOptions) => {
+      if (!isNativePress(pressOptions)) {
+        return await withArbitratedBase(async () => await basePressPoint(point, pressOptions));
+      }
+      return await nativePress(point, pressOptions);
+    };
+  }
+  if (base.doubleTap) {
+    const baseDoubleTap = base.doubleTap.bind(base);
+    interactor.doubleTap = async (x, y) =>
+      await withNativeMutation<PointerResult>(
+        'doubleTap',
+        async (client, signal) => {
+          await client.pressSeries(x, y, { count: 1, doubleTap: true, signal });
+          return {};
+        },
+        async () => await baseDoubleTap(x, y),
+      );
+  }
+  interactor.longPress = async (x, y, durationMs) =>
+    await withNativeMutation<PointerResult>(
+      'longPress',
+      async (client, signal) => {
+        await client.longPress(x, y, durationMs ?? DEFAULT_IOS_LONG_PRESS_MS, { signal });
+        return {};
+      },
+      async () => await base.longPress(x, y, durationMs),
+    );
+  if (base.performGesture) interactor.performGesture = nativeGesture;
+  if (base.home) {
+    const baseHome = base.home.bind(base);
+    interactor.home = async () =>
+      await withNativeMutation(
+        'home',
+        async (client, signal) => await client.home({ signal }),
+        async () => await baseHome(),
+        unlessFoldable,
+      );
+  }
+  if (base.appSwitcher) {
+    const baseAppSwitcher = base.appSwitcher.bind(base);
+    interactor.appSwitcher = async () =>
+      await withNativeMutation(
+        'appSwitcher',
+        async (client, signal) => await client.appSwitcher({ signal }),
+        async () => await baseAppSwitcher(),
+        unlessFoldable,
+      );
+  }
+  if (base.lockScreen) {
+    const baseLockScreen = base.lockScreen.bind(base);
+    interactor.lockScreen = async () =>
+      await withNativeMutation(
+        'lockScreen',
+        async (client, signal) => {
+          const response = await client.lockScreen({ signal });
+          if (!response.locked) throw unconfirmedError(device, 'lock state', 'locked');
+        },
+        async () => await baseLockScreen(),
+      );
+  }
+  if (base.unlockScreen) {
+    const baseUnlockScreen = base.unlockScreen.bind(base);
+    interactor.unlockScreen = async () =>
+      await withNativeMutation(
+        'unlockScreen',
+        async (client, signal) => {
+          const response = await client.unlockScreen({ signal });
+          if (response.locked) throw unconfirmedError(device, 'lock state', 'unlocked');
+        },
+        async () => await baseUnlockScreen(),
+      );
+  }
+  if (base.shake) {
+    const baseShake = base.shake.bind(base);
+    interactor.shake = async () =>
+      await withNativeMutation(
+        'shake',
+        async (client, signal) => await client.shake({ signal }),
+        async () => await baseShake(),
+      );
+  }
+  if (base.keyboardDismiss) {
+    const keyboardDismiss = base.keyboardDismiss.bind(base);
+    interactor.keyboardDismiss = async () =>
+      await withArbitratedBase(async () => await keyboardDismiss());
+  }
+  if (base.keyboardEnter) {
+    const keyboardEnter = base.keyboardEnter.bind(base);
+    interactor.keyboardEnter = async () =>
+      await withArbitratedBase(async () => await keyboardEnter());
+  }
+  return interactor;
+}
+
+/** A press the companion can serve whole: a primary-button press with no runner-side admission. */
+function isNativePress(options: PressPointOptions): boolean {
+  return options.button === 'primary' && options.coordinateTapTextInputEvidence === undefined;
+}
+
+type NativeGestureRoute =
+  | Readonly<{ kind: 'swipe'; from: Point; to: Point }>
+  | Readonly<{ kind: 'pinch'; center: Point; scale: number; radius: number }>;
+
+/**
+ * Maps a portable plan onto one companion HID event, or answers `undefined` when the plan needs
+ * what only the runner reproduces: an edge or Split View origin, a curved or paced path, a hold at
+ * the end (`endpoint-hold` keeps the runner's exact hold and release timing), or a two-finger move
+ * that is not a pinch.
+ */
+function planNativeGesture(plan: GesturePlan): NativeGestureRoute | undefined {
+  if (plan.topology === 'single') {
+    if (plan.executionProfile !== 'timed-pan') return undefined;
+    if (plan.contactOrigin !== undefined) return undefined;
+    const [{ samples }] = plan.pointers;
+    if (!isUniformLinearPath(samples, plan.durationMs)) return undefined;
+    const { start, end } = singlePointerPlanEndpoints(plan);
+    return { kind: 'swipe', from: start, to: end };
+  }
+  if (plan.intent !== 'pinch') return undefined;
+  const [first, second] = plan.pointers;
+  const startA = first.samples[0]?.point;
+  const startB = second.samples[0]?.point;
+  const endA = first.samples.at(-1)?.point;
+  const endB = second.samples.at(-1)?.point;
+  if (!startA || !startB || !endA || !endB) return undefined;
+  const startSpan = distance(startA, startB);
+  const endSpan = distance(endA, endB);
+  if (startSpan < MIN_SPAN_PX || endSpan < MIN_SPAN_PX) return undefined;
+  const startCenter = midpoint(startA, startB);
+  const endCenter = midpoint(endA, endB);
+  if (distance(startCenter, endCenter) > PINCH_CENTER_DRIFT_PX) return undefined;
+  return { kind: 'pinch', center: startCenter, scale: endSpan / startSpan, radius: startSpan / 2 };
+}
+
+/** Whether every sample sits where a constant-speed straight swipe over `durationMs` would put it. */
+function isUniformLinearPath(
+  samples: readonly Readonly<{ offsetMs: number; point: Point }>[],
+  durationMs: number,
+): boolean {
+  const first = samples[0];
+  const last = samples.at(-1);
+  if (!first || !last || samples.length < 2) return false;
+  if (Math.abs(first.offsetMs) > TIMELINE_TOLERANCE_MS) return false;
+  if (Math.abs(last.offsetMs - durationMs) > TIMELINE_TOLERANCE_MS) return false;
+  const length = distance(first.point, last.point);
+  if (length < MIN_SPAN_PX) return false;
+  return samples.every((sample) => {
+    const progress = durationMs <= 0 ? 1 : sample.offsetMs / durationMs;
+    const expected = {
+      x: first.point.x + (last.point.x - first.point.x) * progress,
+      y: first.point.y + (last.point.y - first.point.y) * progress,
+    };
+    return distance(expected, sample.point) <= LINEAR_PATH_TOLERANCE_PX;
+  });
+}
+
+function distance(a: Point, b: Point): number {
+  return Math.hypot(a.x - b.x, a.y - b.y);
+}
+
+function midpoint(a: Point, b: Point): Point {
+  return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+}
+
+function describeReason(error: unknown): string | undefined {
+  if (!(error instanceof AppError)) return undefined;
+  const reason = error.details?.reason;
+  return typeof reason === 'string' ? reason : undefined;
+}
+
+/** The reason a lease signal aborted, as the error a caller sees. */
+function abortError(signal: AbortSignal): Error {
+  const reason: unknown = signal.reason;
+  return reason instanceof Error ? reason : createRequestCanceledError();
+}
+
+/**
+ * The failure of a native write the lease signal interrupted. The write may already have reached
+ * the device, so a typed refusal that claims `dispatched: 'no'` is widened to `unknown`.
+ */
+function interruptedWrite(error: unknown, signal: AbortSignal): unknown {
+  const reason = abortError(signal);
+  const failure = error === signal.reason ? reason : error;
+  if (!(failure instanceof AppError) || failure.details?.dispatched !== 'no') return failure;
+  return new AppError(
+    failure.code,
+    failure.message,
+    { ...failure.details, dispatched: 'unknown' },
+    failure,
+  );
+}
+
+/**
+ * The companion answered, but not with the state that was asked for. It may have landed, so this
+ * never falls back: a second dispatch would act on a device the first already changed.
+ */
+function unconfirmedError(device: DeviceInfo, what: string, wanted: string): AppError {
+  return simulatorNativeError(
+    'COMMAND_FAILED',
+    `idb_companion did not confirm the requested ${what} (${wanted}).`,
+    {
+      reason: SIMULATOR_NATIVE_REASONS.grpcError.reason,
+      dispatched: 'unknown',
+      details: { deviceId: device.id, requested: wanted },
+      hint: 'Take a snapshot or screenshot to see the device, then retry.',
+    },
+  );
+}

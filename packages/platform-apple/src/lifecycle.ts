@@ -17,6 +17,7 @@ import {
 } from '@agent-device/contracts/application-lifecycle-interaction';
 import { isDeepLinkTarget, isWebUrl } from '@agent-device/contracts/command';
 import { hasSimulatorBridge } from './snapshot-observability.ts';
+import { isLocalIdbEligibleSimulator } from './simulator-native/backend-config.ts';
 import { ensureAppleReady, type AppleReadinessOptions } from './readiness/runtime.ts';
 import {
   resolveRunnerPrewarmPolicy,
@@ -53,7 +54,8 @@ type AppleLifecycleHost = Pick<
   | 'deviceReadiness'
   | 'deviceShutdown'
   | 'localInteractors'
->;
+> &
+  Partial<Pick<PlatformRuntimeHost, 'hostEnvironment'>>;
 
 type AppleLifecycleParams = Readonly<{
   host: AppleLifecycleHost;
@@ -66,19 +68,20 @@ type AppleLifecycleParams = Readonly<{
 type AppleLifecycleServices = Pick<
   PlatformRuntimeHost,
   'appleApplications' | 'clock' | 'localInteractors'
-> & {
-  ensureReady(
-    device: DeviceInfo,
-    signal: AbortSignal,
-    options?: AppleReadinessOptions,
-  ): Promise<DeviceInfo>;
-  shutdownTarget: PlatformRuntimeHost['deviceShutdown']['apple']['shutdownTarget'];
-  resolveDevClientLaunchUrl(
-    device: DeviceInfo,
-    input: OpenApplicationInput,
-  ): Promise<string | undefined>;
-  runnerFreeObservation: boolean;
-};
+> &
+  Partial<Pick<PlatformRuntimeHost, 'hostEnvironment'>> & {
+    ensureReady(
+      device: DeviceInfo,
+      signal: AbortSignal,
+      options?: AppleReadinessOptions,
+    ): Promise<DeviceInfo>;
+    shutdownTarget: PlatformRuntimeHost['deviceShutdown']['apple']['shutdownTarget'];
+    resolveDevClientLaunchUrl(
+      device: DeviceInfo,
+      input: OpenApplicationInput,
+    ): Promise<string | undefined>;
+    runnerFreeObservation: boolean;
+  };
 
 /** Local host tools supply the same lifecycle sequencing used by forwarded Apple runners. */
 export function bindAppleApplicationLifecycle(
@@ -158,6 +161,22 @@ export function bindAppleApplicationLifecycleWithServices(
 
 type BoundAppleInteractor = ReturnType<typeof bindLocalApplicationLifecycleInteractor>;
 
+/**
+ * Starts the bundled `idb_companion` for a local simulator while the open proceeds, so the first
+ * native input finds it running. It never waits, never fails the open, and does nothing for a
+ * host that names no environment (a forwarded provider runner).
+ */
+function warmSimulatorNativeCompanionInBackground(
+  host: Pick<AppleLifecycleServices, 'hostEnvironment'>,
+  device: DeviceInfo,
+): void {
+  const env = host.hostEnvironment?.env;
+  if (env === undefined || !isLocalIdbEligibleSimulator(device)) return;
+  void import('./simulator-native-facade.ts')
+    .then(({ warmSimulatorNativeCompanion }) => warmSimulatorNativeCompanion(device, env))
+    .catch(() => {});
+}
+
 async function openAppleApplication(
   host: AppleLifecycleServices,
   binding: BoundAppleInteractor,
@@ -166,6 +185,7 @@ async function openAppleApplication(
 ): Promise<OpenApplicationOutcome> {
   const timing: MutableOpenTiming = {};
   const localIosSimulator = isIosSimulator(binding.device);
+  if (localIosSimulator) warmSimulatorNativeCompanionInBackground(host, binding.device);
   const runner = createRunnerPrewarm(host, binding, input, timing);
   const policy = resolveRunnerPrewarmPolicy(binding.device, input, host.runnerFreeObservation);
   if (policy.runnerDemand) timing.runnerDemand = policy.runnerDemand;

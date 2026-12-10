@@ -180,6 +180,7 @@ function appInventoryFacts(device: DeviceInfo) {
 }
 
 export function createApplePlatformRuntime(host: PlatformRuntimeHost): PlatformRuntimeOwner {
+  const simulatorNativeOwner = holdSimulatorNativeCompanions();
   const appLogs = createAppleAppLogRuntime(host);
   const snapshotRoute = createAppleSnapshotRoute(host);
   // A daemon setting, read on the first macOS device and kept for the owner's lifetime so facts and
@@ -452,9 +453,39 @@ export function createApplePlatformRuntime(host: PlatformRuntimeHost): PlatformR
       }) satisfies DeviceBinding<PlatformRuntimeOperations>;
     },
     shutdown: async () => {
-      await Promise.all([appLogs.shutdown(), snapshotRoute.shutdown()]);
+      await Promise.all([
+        appLogs.shutdown(),
+        snapshotRoute.shutdown(),
+        releaseSimulatorNativeCompanions(simulatorNativeOwner),
+      ]);
     },
   });
+}
+
+/**
+ * The Apple runtimes of this process that have not shut down. Holding a place here is synchronous
+ * and loads no native module, so a runtime that never drives a simulator stays cheap.
+ */
+const liveSimulatorNativeHolders = new Set<symbol>();
+
+function holdSimulatorNativeCompanions(): symbol {
+  const holder = Symbol('apple-platform-runtime');
+  liveSimulatorNativeHolders.add(holder);
+  return holder;
+}
+
+/**
+ * Releases one runtime's hold on the process-lived companion pool. Only the last live Apple runtime
+ * hands its release to the native module, which stops the pool unless another owner (an embedded
+ * host) still holds it; a short-lived runtime beside a live one never kills its companions.
+ */
+async function releaseSimulatorNativeCompanions(holder: symbol): Promise<void> {
+  if (!liveSimulatorNativeHolders.delete(holder) || liveSimulatorNativeHolders.size > 0) return;
+  const { registerSimulatorNativeRuntimeOwner, releaseSimulatorNativeRuntimeOwner } =
+    await import('./simulator-native/index.ts');
+  // A runtime created while the module loaded owns the pool now.
+  if (liveSimulatorNativeHolders.size > 0) return;
+  await releaseSimulatorNativeRuntimeOwner(registerSimulatorNativeRuntimeOwner());
 }
 
 function applePerfFacts(device: DeviceInfo): Readonly<{
