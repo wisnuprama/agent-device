@@ -1,8 +1,26 @@
 # PRD: Fast iOS Simulator Control via Bundled `idb_companion`
 
-**Status:** In Progress (Implementation Wave 1)  
+**Status:** Implementation complete on Linux. Waiting for macOS host verification.  
+**Last Updated:** 2026-12-10  
+**Pull Request:** [wisnuprama/agent-device#1](https://github.com/wisnuprama/agent-device/pull/1) (head `6c6b01a39`)  
 **Branch:** `perf/ios-simulator-control`  
 **Distribution Target:** Shopeenator desktop app (Tauri + Rust + Bun single-file executable) and standard `agent-device` CLI / MCP / SDK.
+
+## 0. Current Status
+
+| Area | State |
+| --- | --- |
+| Implementation (Waves 1 to 8) | Done. Merged into PR #1. |
+| Linux verification | Done. 542/542 Vitest tests, 48/48 layering tests, `oxlint`, `oxfmt`, `tsc -b`, `tsdown`. |
+| Independent reviews | Done. DeepSeek V4.1 Flash wire review, Opus 5.5 safety review, three Opus 5.5 audits (architecture, bugs, regressions), Opus 5.5 final review. All P0, P1, and P2 findings are fixed. |
+| macOS host verification | Not started. Follow the checklist in section 5 and in `MESSAGE_BOARD.md`. |
+| Shopeenator integration | Deferred. Follow `SHOPEENATOR_INTEGRATION.md`. |
+
+**Goals that are only partly done (deferred to Shopeenator integration):**
+
+- **Goal 3 (live display feed):** The stream controller works in the daemon. There is no HTTP or WebSocket route for the Shopeenator Rust host yet.
+- **Goal 5 (native recording):** The recording helper exists. The `record start` host still uses `simctl recordVideo` because it gives durable markers. The native recording seam is documented in `SHOPEENATOR_INTEGRATION.md`.
+- **Goal 6 (arbitration):** The arbitrator works in the daemon. It is not yet unified with the daemon hold API (`/admin/human-control/holds`) in one `LeaseRegistry`.
 
 ## 1. Problem Statement
 
@@ -41,14 +59,14 @@ Current local iOS Simulator control in `agent-device` has high per-action and di
 
 ## 5. Acceptance Criteria
 
-### Linux Host (Implemented and Verified Now)
+### Linux Host (Done)
 - Complete pure-TypeScript protobuf v3 + `node:http2` gRPC client matching Meta `facebook/idb/main/proto/idb.proto`.
 - Complete companion manager, binary discovery (Bun `$bunfs`-safe), live stream controller, control arbitrator, native recording helper, interactor adapter, screenshot fast path, pre-warming, and shutdown wiring.
 - Real `node:http2` mock `idb_companion` harness in Vitest testing both TCP and UDS transports, all RPCs, stream backpressure, crash recovery, arbitration refusals, and XCTest fallback safety (`dispatched: 'no'` vs `'unknown'`).
 - TypeScript typecheck, `oxlint`, `oxfmt`, `check:layering`, `tsdown` build, and ADR citation guard all pass.
-- Independent DeepSeek V4.1 Flash code review completed and all findings fixed.
+- Independent DeepSeek V4.1 Flash and Claude Opus 5.5 code reviews completed and all findings fixed.
 
-### Mac Host (Deferred Verification Checklist)
+### Mac Host (Not Started)
 - Stage bundled `idb_companion` with `scripts/bundle-idb-companion.sh` and verify `bun build --compile` executable resolves it cleanly.
 - Measure first-frame latency (< 2 s), sustained live stream rate (45 to 60 fps during animation), idle CPU restoration on stream stop, screenshot latency vs `simctl`, and median touch-to-pixel latency (< 150 ms).
 - Run differential tests comparing `AGENT_DEVICE_IOS_SIMULATOR_BACKEND=idb` vs `xctest` on the same arm64 Mac, Xcode, app, and interaction trace (including foldable iPhone Duo display handling and scoped `--ios-simulator-device-set`).
