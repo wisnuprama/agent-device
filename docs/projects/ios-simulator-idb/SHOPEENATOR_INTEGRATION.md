@@ -3,7 +3,7 @@
 **Status:** Handoff for the Shopeenator production cutover.  
 **Branch:** `perf/ios-simulator-control`.  
 **Applies to:** `agent-device` used standalone, and `agent-device` embedded in Shopeenator (Tauri + Rust + Bun `bun build --compile`).  
-**Related:** [PRD.md](./PRD.md) (see [PRD section 0, Current Status](./PRD.md#0-current-status) for overall progress) | [TECH_DESIGN.md](./TECH_DESIGN.md) | [MESSAGE_BOARD.md](./MESSAGE_BOARD.md) | [ADR 0042](../../adr/0042-ios-simulator-idb-companion.md)
+**Related:** [PRD.md](./PRD.md) (see [PRD section 0, Current Status](./PRD.md#0-current-status) for overall progress) | [TECH_DESIGN.md](./TECH_DESIGN.md) | [MESSAGE_BOARD.md](./MESSAGE_BOARD.md) | [GAP_ANALYSIS.md](./GAP_ANALYSIS.md) | [ADR 0042](../../adr/0042-ios-simulator-idb-companion.md)
 
 This guide records the Wave 6 audit decisions and the Wave 7 fixes. It also lists the five architecture items that are deferred (2.A to 2.E). Do not start the Shopeenator production cutover before the five deferred items are done. The [PRD goals](./PRD.md#2-goals) define what each item must deliver.
 
@@ -365,4 +365,5 @@ Record any deviation with the pinned companion SHA, the macOS version, the Xcode
 - Companion ownership is not durable across a daemon crash, and two daemons can still duplicate a companion (Section 2.C).
 - Apple Simulator recording still uses `simctl recordVideo` (Section 2.D).
 - An old or user-installed companion is found only when calls fail. There is no setup-time compatibility check yet (Section 2.E).
+- Hot-path gaps against Claude Desktop (AX bridge reads and writes, text entry, free-form gestures, recovery, native surface display) are listed in [GAP_ANALYSIS.md](./GAP_ANALYSIS.md).
 - `type`, `fill`, `focus`, alerts, system modals, custom-action snapshots, non-pinch multi-finger gestures, `screenshot --mask=black`, physical devices, and tvOS stay on the XCTest or `simctl` path by design.

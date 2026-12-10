@@ -4,7 +4,7 @@
 **Last Updated:** 2026-12-11  
 **Pull Request:** [wisnuprama/agent-device#1](https://github.com/wisnuprama/agent-device/pull/1) (head `6c6b01a39`)  
 **Branch:** `perf/ios-simulator-control`  
-**Related:** [Shopeenator Integration Guide](./SHOPEENATOR_INTEGRATION.md) | [TECH_DESIGN.md](./TECH_DESIGN.md) | [MESSAGE_BOARD.md](./MESSAGE_BOARD.md) | [ADR 0042](../../adr/0042-ios-simulator-idb-companion.md)  
+**Related:** [Shopeenator Integration Guide](./SHOPEENATOR_INTEGRATION.md) | [TECH_DESIGN.md](./TECH_DESIGN.md) | [MESSAGE_BOARD.md](./MESSAGE_BOARD.md) | [Gap Analysis vs Claude Desktop](./GAP_ANALYSIS.md) | [ADR 0042](../../adr/0042-ios-simulator-idb-companion.md)  
 **Distribution Target:** Shopeenator desktop app (Tauri + Rust + Bun single-file executable) and standard `agent-device` CLI / MCP / SDK.
 
 ## 0. Current Status
@@ -16,6 +16,7 @@
 | Independent reviews | Done. DeepSeek V4.1 Flash wire review, Opus 5.5 safety review, three Opus 5.5 audits (architecture, bugs, regressions), Opus 5.5 final review. All P0, P1, and P2 findings are fixed. |
 | macOS host verification | Not started. Follow the checklist in [section 5](#5-acceptance-criteria) and the [Mac host bring-up sequence](./SHOPEENATOR_INTEGRATION.md#4-mac-host-bring-up-verification-sequence). |
 | Shopeenator integration | Deferred. Follow the [Shopeenator Integration Guide](./SHOPEENATOR_INTEGRATION.md). |
+| Further hot-path work | Analysed, not started. See the [Gap Analysis vs Claude Desktop](./GAP_ANALYSIS.md) (G1 to G8). |
 
 **Goals that are only partly done (deferred to Shopeenator integration):**
 
