@@ -5,7 +5,7 @@
 **Applies to:** `agent-device` used standalone, and `agent-device` embedded in Shopeenator (Tauri + Rust + Bun `bun build --compile`).  
 **Related:** [PRD.md](./PRD.md) (see [PRD section 0, Current Status](./PRD.md#0-current-status) for overall progress) | [TECH_DESIGN.md](./TECH_DESIGN.md) | [MESSAGE_BOARD.md](./MESSAGE_BOARD.md) | [ADR 0042](../../adr/0042-ios-simulator-idb-companion.md)
 
-This guide records the Wave 6 audit decisions and the Wave 7 fixes. It also lists the four architecture items that Wave 7 defers. Do not start the Shopeenator production cutover before the four deferred items are done. The [PRD goals](./PRD.md#2-goals) define what each item must deliver.
+This guide records the Wave 6 audit decisions and the Wave 7 fixes. It also lists the five architecture items that are deferred (2.A to 2.E). Do not start the Shopeenator production cutover before the five deferred items are done. The [PRD goals](./PRD.md#2-goals) define what each item must deliver.
 
 ---
 
@@ -69,7 +69,7 @@ Rust must not call the gRPC wire directly in this release. The TypeScript client
 
 ## 2. Deferred Architecture Items (Required Before Shopeenator Production Cutover)
 
-The Wave 6 architecture audit found four seams that are correct inside `agent-device` but not complete for a second host process. Wave 7 does not implement them. Do not ship the Shopeenator cutover before they are done.
+The Wave 6 architecture audit found four seams (2.A to 2.D) that are correct inside `agent-device` but not complete for a second host process. Wave 7 does not implement them. Item 2.E (companion compatibility check) was added after the Wave 7 review, because many developers install their own `idb_companion`. Do not ship the Shopeenator cutover before they are done.
 
 ### 2.A Unify the human-control lease with the daemon `LeaseRegistry`
 
@@ -152,6 +152,41 @@ The native controller (`packages/platform-apple/src/simulator-native/recording.t
 3. Make recovery non-destructive. On reattach, inspect the companion. If it is alive, re-open the record stream or finalize the file. If it is gone, mark the descriptor lost. Never signal the companion from a recording cleanup path.
 4. Prove the ownership boundary with seam tests through `startAppleHostRecording`: markers present, stop finalizes the MP4, a crash recovers the file, and orphan cleanup does not signal the companion.
 5. Keep `simctl recordVideo` as the default until these tests pass on a Mac host. Set the native recorder only for a host that owns its companion exclusively.
+
+### 2.E Companion compatibility check during first setup
+
+**Why this is needed.** Many developers already have their own `idb_companion`, usually Homebrew v1.1.8 from 2022. The client follows `idb.proto` from `facebook/idb` `main`. Today the runtime finds an old or incompatible build only after calls fail:
+
+- Under Bun (TCP), v1.1.8 binds `::`. The start is rejected and every call uses XCTest. The user sees no message.
+- v1.1.8 refuses `pinch` and `shake` with `INVALID_ARGUMENT` (`idb-client.ts`, `unsupportedHidEventError`), and answers `set_orientation` without confirmation.
+- A message shape that changed since 2022 gives protocol errors. After 3 errors in a row, the circuit breaker turns that operation family off until the daemon restarts (`DEGRADATION_FAILURE_THRESHOLD` in `simulator-native/index.ts`). The user pays 3 failed calls first.
+
+Shopeenator must find these problems once, at first setup, and not during an agent run.
+
+**Required plan.**
+
+1. **Run the check in the first-run setup flow.** Also run it after an app update, after an Xcode change (`DEVELOPER_DIR`), and when the resolved binary path or its file hash changes. Cache the result with the binary path, the hash, the companion version, and the Xcode version. A cached pass skips the check on later launches.
+2. **Resolve the binary the same way the runtime does.** Use the same order (`AGENT_DEVICE_IDB_COMPANION_BIN`, beside the executable, project, Homebrew, `PATH`). Show the user which path and which source were found. A Homebrew or `PATH` build must be labeled "user-installed".
+3. **Read the version.** Run `idb_companion --version` with a short timeout (2 s). Compare it with the pinned `facebook/idb` SHA or version in the vendor directory (Section 3.5). Record the answer.
+4. **Probe the capabilities on a real start.** Start the companion with the same transport that Shopeenator uses in production, against one booted simulator. Then check:
+   - The endpoint is loopback or UDS. A `::` bind fails the check (same rule as `isUnsafeTcpBindError`).
+   - `connect` answers, and the cached `IdbCompanionInfo` reports `hid_text` and `screenshot_app_context` (Section 3.5, step 4).
+   - `describe` answers for the target UDID.
+   - One screenshot decodes as an image.
+   - Do not send HID events during setup. A tap on the user's simulator is a side effect. Read HID support from the version and the capability answer.
+5. **Classify the result in three levels:**
+
+   | Result | Meaning | Shopeenator action |
+   | --- | --- | --- |
+   | `supported` | Bundled build, or a build that matches the pin and passes every probe. | Use `AGENT_DEVICE_IOS_SIMULATOR_BACKEND=auto`. |
+   | `limited` | Works on a safe transport, but has known gaps (for example v1.1.8 over UDS: no `pinch`, no `shake`). | Use the companion. Show which actions use XCTest. |
+   | `unsupported` | Unsafe bind, start failure, protocol error, or no `connect` answer. | Set `AGENT_DEVICE_IOS_SIMULATOR_BACKEND=xctest` for this binary, or point `AGENT_DEVICE_IDB_COMPANION_BIN` at the bundled build. Tell the user why in one line. |
+
+6. **Prefer the bundled build.** If a bundled build exists and a user-installed build fails, set `AGENT_DEVICE_IDB_COMPANION_BIN` to the bundled path. Do not ask the user to uninstall their own build, because other tools may use it.
+7. **Expose the result.** Show the level, path, version, and reason in Shopeenator settings or diagnostics, with a "Run check again" button. Write the same data to the start diagnostic, so a bug report contains it.
+8. **Keep the runtime safety rules.** The setup check does not replace the runtime checks (unsafe-bind rejection, the capability-gap fallback, the circuit breaker). It only stops a known-bad binary from reaching an agent run.
+
+**Open question for the standalone CLI.** A standalone user has no setup flow. One option is an `agent-device doctor ios-companion` command that runs steps 2 to 5 and prints the level. A second option is to run the same probe once on the first `open` and cache it under the agent-device state directory. Decide this together with 2.C, because the probe cache and the durable process records may share one state file.
 
 ---
 
@@ -275,7 +310,7 @@ Do not depend on an arbitrary `idb_companion` from `PATH` in a release. Pin the 
 2. Build the companion from that commit, or take the matching release artifact.
 3. Keep the MIT license text in the bundle.
 4. Require these capabilities at start: `hid_text`, `screenshot_app_context`, and a loopback or UDS endpoint. Record the capability answer in the start diagnostic.
-5. Reject Homebrew v1.1.8. It binds `::`, lacks `pinch` and `shake` on the HID stream, and answers `set_orientation` without confirmation.
+5. Reject Homebrew v1.1.8 as the shipped build. It binds `::`, lacks `pinch` and `shake` on the HID stream, and answers `set_orientation` without confirmation.
 6. Re-run the Section 4 checks for each new pinned revision. Do not update the pin without a Mac run.
 
 ### 3.6 Notarization
@@ -329,4 +364,5 @@ Record any deviation with the pinned companion SHA, the macOS version, the Xcode
 - Human control is not unified with the daemon `LeaseRegistry` yet (Section 2.A).
 - Companion ownership is not durable across a daemon crash, and two daemons can still duplicate a companion (Section 2.C).
 - Apple Simulator recording still uses `simctl recordVideo` (Section 2.D).
+- An old or user-installed companion is found only when calls fail. There is no setup-time compatibility check yet (Section 2.E).
 - `type`, `fill`, `focus`, alerts, system modals, custom-action snapshots, non-pinch multi-finger gestures, `screenshot --mask=black`, physical devices, and tvOS stay on the XCTest or `simctl` path by design.

@@ -1,7 +1,7 @@
 # PRD: Fast iOS Simulator Control via Bundled `idb_companion`
 
 **Status:** Implementation complete on Linux. Waiting for macOS host verification.  
-**Last Updated:** 2026-12-10  
+**Last Updated:** 2026-12-11  
 **Pull Request:** [wisnuprama/agent-device#1](https://github.com/wisnuprama/agent-device/pull/1) (head `6c6b01a39`)  
 **Branch:** `perf/ios-simulator-control`  
 **Related:** [Shopeenator Integration Guide](./SHOPEENATOR_INTEGRATION.md) | [TECH_DESIGN.md](./TECH_DESIGN.md) | [MESSAGE_BOARD.md](./MESSAGE_BOARD.md) | [ADR 0042](../../adr/0042-ios-simulator-idb-companion.md)  
@@ -23,6 +23,7 @@
 - **Goal 5 (native recording):** The recording helper exists. The `record start` host still uses `simctl recordVideo` because it gives durable markers. See [Integration Guide 2.D](./SHOPEENATOR_INTEGRATION.md#2d-native-recording-needs-a-durable-identity-seam).
 - **Goal 6 (arbitration):** The arbitrator works in the daemon. It is not yet unified with the daemon hold API (`/admin/human-control/holds`) in one `LeaseRegistry`. See [Integration Guide 2.A](./SHOPEENATOR_INTEGRATION.md#2a-unify-the-human-control-lease-with-the-daemon-leaseregistry).
 - **Goal 1 (persistent companion):** Companions are owned by one daemon process. Durable process records and sharing across daemons are not done. See [Integration Guide 2.C](./SHOPEENATOR_INTEGRATION.md#2c-durable-process-ownership-and-multi-daemon-sharing).
+- **Goal 7 (Bun and Tauri compatibility):** The runtime finds an old or user-installed `idb_companion` (for example Homebrew v1.1.8) only when calls fail. Shopeenator must check the companion version and capabilities during first setup. See [Integration Guide 2.E](./SHOPEENATOR_INTEGRATION.md#2e-companion-compatibility-check-during-first-setup).
 
 ## 1. Problem Statement
 
