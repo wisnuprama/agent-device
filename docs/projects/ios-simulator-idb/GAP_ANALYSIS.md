@@ -2,7 +2,7 @@
 
 **Status:** Analysis for future work. Nothing in this document is implemented in PR #1.  
 **Last Updated:** 2026-12-11  
-**Related:** [PRD.md](./PRD.md) | [TECH_DESIGN.md](./TECH_DESIGN.md) | [SHOPEENATOR_INTEGRATION.md](./SHOPEENATOR_INTEGRATION.md) | [ADR 0042](../../adr/0042-ios-simulator-idb-companion.md) | [ADR 0004](../../adr/0004-ios-snapshot-backend-strategy.md) | [ADR 0038](../../adr/0038-snapshot-capture-source-routing.md)
+**Related:** [GAP_DEEP_DIVE.md](./GAP_DEEP_DIVE.md) (detailed design for G1, G3, G4, G5, G7) | [PRD.md](./PRD.md) | [TECH_DESIGN.md](./TECH_DESIGN.md) | [SHOPEENATOR_INTEGRATION.md](./SHOPEENATOR_INTEGRATION.md) | [ADR 0042](../../adr/0042-ios-simulator-idb-companion.md) | [ADR 0004](../../adr/0004-ios-snapshot-backend-strategy.md) | [ADR 0038](../../adr/0038-snapshot-capture-source-routing.md)
 
 ## 1. Scope and evidence
 
@@ -92,6 +92,8 @@ The bridge has one request today: `describe` (`apple/snapshot-bridge/SnapshotBri
 
 **Group B: actions (new bridge requests).**
 
+> **Correction (see [GAP_DEEP_DIVE.md](./GAP_DEEP_DIVE.md)).** ADR 0011 already rejects two of these requests. Accessibility activation (`AXElement press`) reports success on a React Native `Pressable` without running its press handler. Setting the value through accessibility (#5351) skips UIKit's edit pipeline, so formatters, refusals, and the delivery budget do not run. Do not build `set_value` or `activate` unless a new ADR reverses those decisions. The table below is kept for the record.
+
 | New request | Replaces | Risk |
 | --- | --- | --- |
 | `set_value` | `fill`, and `type` with any Unicode text | High. An AX value change may not fire app text events. React Native `onChangeText` may not run. Test first |
@@ -117,7 +119,9 @@ The bridge has one request today: `describe` (`apple/snapshot-bridge/SnapshotBri
 
 **Current state.** `type`, `fill`, and `focus` use the runner. The runner confirms focus, types, reads the value back, and reports `textEntryRoute`. Companion `HIDText` cannot confirm focus or read back, and it sends US key codes only (no CJK, no emoji, no accented text, no other keyboard layouts).
 
-**Proposal.**
+> **Correction (see [GAP_DEEP_DIVE.md](./GAP_DEEP_DIVE.md) section 1).** Item 1 conflicts with ADR 0011 (#5351), and a HID Command-A is also rejected there, so a runner-free clear is not possible. The deep dive keeps XCTest as the only writer for `fill`, adds a read-only bridge verb for focus, read-back, and hit-test, and adds a native `type` tier that chooses its route before the first key.
+
+**Original proposal (superseded).**
 
 1. `fill`: AX `set_value` through the bridge (G3 Group B), then read back. Use XCTest as the fallback when the read-back does not match before any write, or for secure fields.
 2. Non-ASCII `type`: set the Simulator clipboard, then paste.
