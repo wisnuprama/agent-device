@@ -1,6 +1,9 @@
-import { rm, writeFile } from 'node:fs/promises';
+import type { Buffer } from 'node:buffer';
+import { mkdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
+import { hostFileExistsSync, hostTemporaryDirectory } from '@agent-device/host-kit/host-file';
+import { AppError } from '@agent-device/kernel/errors';
 import { afterEach, describe, expect, it } from 'vitest';
 import { mkdtempForTest } from '../__tests__/tmp-dir.ts';
 
@@ -17,8 +20,10 @@ import {
   type IdbCompanionSpawnDeps,
   type IdbCompanionSpawnRequest,
 } from './companion-manager.ts';
-import type { GrpcEndpoint } from './grpc-http2.ts';
+import { GRPC_STATUS, type GrpcEndpoint, type GrpcHttp2Client } from './grpc-http2.ts';
+import { IDB_METHODS } from './idb-proto.ts';
 import {
+  mockCompanionReadyLine,
   startMockIdbServer,
   waitForCondition,
   type MockIdbServerHandle,
@@ -53,7 +58,10 @@ afterEach(async () => {
 type FakeCompanion = Readonly<{
   handle: IdbCompanionProcessHandle;
   signals: NodeJS.Signals[];
+  /** Emits the ready line a compliant mock companion writes for `endpoint`. */
   ready: (endpoint: GrpcEndpoint) => void;
+  /** Emits one raw stdout line, so a test can reproduce a malformed or unsafe ready line. */
+  readyLine: (line: string) => void;
   exit: (code?: number | null, signal?: string | null) => void;
 }>;
 
@@ -98,14 +106,8 @@ function createFakeCompanion(): FakeCompanion {
   return {
     handle,
     signals,
-    ready: (endpoint) =>
-      emit(
-        JSON.stringify(
-          endpoint.kind === 'tcp'
-            ? { grpc_port: endpoint.port }
-            : { grpc_path: endpoint.socketPath },
-        ),
-      ),
+    ready: (endpoint) => emit(mockCompanionReadyLine(endpoint)),
+    readyLine: (line) => emit(line),
     exit: (code = null, signal = null) => finish({ code, signal }),
   };
 }
@@ -160,9 +162,9 @@ function createManager(
   return manager;
 }
 
-async function startServer(options: {
-  transport: MockIdbServerTransport;
-}): Promise<MockIdbServerHandle> {
+async function startServer(
+  options: Parameters<typeof startMockIdbServer>[0],
+): Promise<MockIdbServerHandle> {
   const server = await startMockIdbServer(options);
   servers.push(server);
   return server;
@@ -431,7 +433,7 @@ describe('IdbCompanionManager lifecycle hardening', () => {
         '#!/usr/bin/env node',
         "const size = Number(process.env.STDERR_BYTES ?? '0');",
         "process.stderr.write('e'.repeat(size));",
-        String.raw`process.stdout.write(JSON.stringify({ grpc_port: Number(process.env.MOCK_GRPC_PORT) }) + '\n');`,
+        String.raw`process.stdout.write(JSON.stringify({ grpc_port: Number(process.env.MOCK_GRPC_PORT), grpc_bind_addresses: ['127.0.0.1'] }) + '\n');`,
         'setInterval(() => {}, 1000);',
         '',
       ].join('\n'),
@@ -547,6 +549,349 @@ describe('IdbCompanionManager lifecycle hardening', () => {
     await expect(startup).rejects.toBeInstanceOf(Error);
   });
 });
+
+describe('IdbCompanionManager TCP bind hardening', () => {
+  async function startWithReadyLine(payload: Readonly<Record<string, unknown>>): Promise<
+    Readonly<{
+      manager: IdbCompanionManager;
+      fakes: FakeCompanion[];
+    }>
+  > {
+    const fakes: FakeCompanion[] = [];
+    const manager = new IdbCompanionManager({
+      env: {},
+      transport: 'tcp',
+      deps: {
+        resolveBinary: async () => ({ path: BINARY_PATH, source: 'env' }),
+        spawnCompanion: () => {
+          const fake = createFakeCompanion();
+          fakes.push(fake);
+          fake.readyLine(JSON.stringify(payload));
+          return fake.handle;
+        },
+      },
+    });
+    managers.push(manager);
+    return { manager, fakes };
+  }
+
+  it.each([
+    ['omits grpc_bind_addresses', { grpc_port: 54_321 }],
+    ['binds every interface', { grpc_port: 54_321, grpc_bind_addresses: ['::'] }],
+    [
+      'includes one non-loopback address',
+      { grpc_port: 54_321, grpc_bind_addresses: ['127.0.0.1', '0.0.0.0'] },
+    ],
+    ['reports an empty address list', { grpc_port: 54_321, grpc_bind_addresses: [] }],
+  ])('rejects a TCP ready line that %s', async (_label, payload) => {
+    const { manager, fakes } = await startWithReadyLine(payload);
+
+    const error = await rejectionError(manager.ensureSession(DEVICE));
+
+    expect(error.details).toMatchObject({
+      reason: 'idb_companion_start_failed',
+      dispatched: 'no',
+    });
+    expect(String(error.details?.hint)).toMatch(/UDS|bundled/);
+    expect(fakes[0]?.signals).toContain('SIGTERM');
+  });
+
+  it('accepts an IPv6 loopback bind address', async () => {
+    const server = await startServer({ transport: 'tcp' });
+    const endpoint = server.endpoint;
+    if (endpoint.kind !== 'tcp') throw new Error('Expected a TCP mock companion');
+    const { manager } = await startWithReadyLine({
+      grpc_port: endpoint.port,
+      grpc_bind_addresses: ['::1'],
+    });
+
+    await expect(manager.ensureSession(DEVICE)).resolves.toMatchObject({
+      endpoint,
+    });
+  });
+});
+
+describe('IdbCompanionManager startup failure classification', () => {
+  it('wraps a first connect RPC failure as a start failure and caches the cooldown', async () => {
+    const server = await startServer({
+      transport: 'tcp',
+      failMethod: IDB_METHODS.connect,
+      failStatus: GRPC_STATUS.UNAVAILABLE,
+      failAfterMessages: 0,
+    });
+    const harness = createHarness(server);
+    const manager = createManager(harness, 'tcp');
+
+    const first = await rejectionError(manager.ensureSession(DEVICE));
+
+    expect(first.details).toMatchObject({
+      reason: 'idb_companion_start_failed',
+      dispatched: 'no',
+    });
+    expect(first.cause).toBeInstanceOf(Error);
+
+    const second = await rejectionError(manager.ensureSession(DEVICE));
+
+    expect(second.details).toMatchObject({
+      reason: 'idb_companion_start_failed',
+      dispatched: 'no',
+    });
+    expect(harness.spawnRequests).toHaveLength(1);
+  });
+
+  it('does not record a failed-start cooldown for a speculative warm', async () => {
+    const spawnRequests: IdbCompanionSpawnRequest[] = [];
+    const manager = new IdbCompanionManager({
+      env: {},
+      transport: 'tcp',
+      failedStartCooldownMs: 60_000,
+      deps: {
+        resolveBinary: async () => ({ path: BINARY_PATH, source: 'env' }),
+        spawnCompanion: (request) => {
+          spawnRequests.push(request);
+          const fake = createFakeCompanion();
+          fake.exit(1);
+          return fake.handle;
+        },
+      },
+    });
+    managers.push(manager);
+
+    await expect(manager.warm(DEVICE)).resolves.toBeUndefined();
+    expect(spawnRequests).toHaveLength(1);
+
+    await expect(manager.ensureSession(DEVICE)).rejects.toMatchObject({
+      details: { reason: 'idb_companion_start_failed', dispatched: 'no' },
+    });
+    // The real request spawned again: warm never poisoned the cooldown.
+    expect(spawnRequests).toHaveLength(2);
+
+    await expect(manager.ensureSession(DEVICE)).rejects.toMatchObject({
+      details: { reason: 'idb_companion_start_failed', dispatched: 'no' },
+    });
+    // The real request's failure now holds the cooldown.
+    expect(spawnRequests).toHaveLength(2);
+  });
+
+  it('shares one startup deadline across endpoint discovery and the connect RPC', async () => {
+    const connectTimeouts: number[] = [];
+    const manager = new IdbCompanionManager({
+      env: {},
+      transport: 'tcp',
+      startupTimeoutMs: 1_000,
+      deps: {
+        resolveBinary: async () => ({ path: BINARY_PATH, source: 'env' }),
+        spawnCompanion: () => {
+          const fake = createFakeCompanion();
+          setTimeout(() => fake.ready({ kind: 'tcp', host: '127.0.0.1', port: 5_4321 }), 250);
+          return fake.handle;
+        },
+        connectClient: () => createConnectTimeoutClient(connectTimeouts),
+      },
+    });
+    managers.push(manager);
+
+    await rejectionError(manager.ensureSession(DEVICE));
+
+    expect(connectTimeouts).toHaveLength(1);
+    const connectTimeout = connectTimeouts[0] ?? 0;
+    expect(connectTimeout).toBeGreaterThan(0);
+    // The endpoint wait consumed part of the 1 s budget, so connect cannot get the full second.
+    expect(connectTimeout).toBeLessThan(900);
+  });
+
+  it('limits only the caller wait on a short timeout without killing or poisoning the shared startup', async () => {
+    const server = await startServer({ transport: 'tcp' });
+    let spawns = 0;
+    let fake: FakeCompanion | undefined;
+    const manager = new IdbCompanionManager({
+      env: {},
+      transport: 'tcp',
+      startupTimeoutMs: 5_000,
+      deps: {
+        resolveBinary: async () => ({ path: BINARY_PATH, source: 'env' }),
+        spawnCompanion: () => {
+          spawns += 1;
+          fake = createFakeCompanion();
+          setTimeout(() => fake?.ready(server.endpoint), 120);
+          return fake.handle;
+        },
+      },
+    });
+    managers.push(manager);
+
+    const timedOut = await rejectionError(manager.ensureSession(DEVICE, { timeoutMs: 25 }));
+    expect(timedOut.details).toMatchObject({
+      reason: 'idb_companion_start_failed',
+      dispatched: 'no',
+      timeoutMs: 25,
+    });
+
+    // The shared startup was not killed or put into cooldown, so the next caller gets the session.
+    const session = await manager.ensureSession(DEVICE);
+    expect(session.endpoint).toEqual(server.endpoint);
+    expect(spawns).toBe(1);
+    expect(fake?.signals).toEqual([]);
+  });
+
+  it('remembers a TCP binary rejected for unverified bind addresses across warm and ensureSession', async () => {
+    const server = await startServer({ transport: 'tcp' });
+    const endpoint = server.endpoint;
+    if (endpoint.kind !== 'tcp') throw new Error('Expected a TCP mock companion');
+    let spawns = 0;
+    const manager = new IdbCompanionManager({
+      env: {},
+      transport: 'tcp',
+      failedStartCooldownMs: 0,
+      deps: {
+        resolveBinary: async () => ({ path: BINARY_PATH, source: 'homebrew' }),
+        spawnCompanion: () => {
+          spawns += 1;
+          const fake = createFakeCompanion();
+          fake.readyLine(JSON.stringify({ grpc_port: endpoint.port }));
+          return fake.handle;
+        },
+      },
+    });
+    managers.push(manager);
+
+    await expect(manager.ensureSession(DEVICE)).rejects.toMatchObject({
+      details: { reason: 'idb_companion_start_failed', dispatched: 'no', grpcBindAddresses: [] },
+    });
+    await expect(manager.warm(DEVICE)).resolves.toBeUndefined();
+    await expect(manager.ensureSession(DEVICE)).rejects.toMatchObject({
+      details: { reason: 'idb_companion_start_failed', dispatched: 'no', grpcBindAddresses: [] },
+    });
+    expect(spawns).toBe(1);
+  });
+});
+
+describe('IdbCompanionManager shutdown and binary caching', () => {
+  it('refuses every post-shutdown spawn from ensureSession and warm', async () => {
+    const server = await startServer({ transport: 'tcp' });
+    const harness = createHarness(server);
+    const manager = createManager(harness, 'tcp');
+
+    await manager.ensureSession(DEVICE);
+    await manager.shutdown();
+    const spawnsAtShutdown = harness.spawnRequests.length;
+
+    await expect(manager.warm(DEVICE)).resolves.toBeUndefined();
+    await expect(manager.ensureSession(DEVICE)).rejects.toMatchObject({
+      details: { reason: 'idb_companion_unavailable', dispatched: 'no' },
+    });
+    expect(harness.spawnRequests).toHaveLength(spawnsAtShutdown);
+  });
+
+  it('resolves an absent binary once inside the not-found cache window', async () => {
+    let lookups = 0;
+    const manager = new IdbCompanionManager({
+      env: { PATH: '/usr/bin:/bin' },
+      transport: 'tcp',
+      binaryNotFoundCacheTtlMs: 60_000,
+      deps: {
+        resolveBinary: async () => {
+          lookups += 1;
+          return undefined;
+        },
+      },
+    });
+    managers.push(manager);
+
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      await expect(manager.ensureSession(DEVICE)).rejects.toMatchObject({
+        code: 'TOOL_MISSING',
+        details: { reason: 'idb_companion_not_found', dispatched: 'no' },
+      });
+    }
+
+    expect(lookups).toBe(1);
+  });
+
+  it('searches again on every request when the not-found cache is disabled', async () => {
+    let lookups = 0;
+    const manager = new IdbCompanionManager({
+      env: { PATH: '/usr/bin:/bin' },
+      transport: 'tcp',
+      binaryNotFoundCacheTtlMs: 0,
+      deps: {
+        resolveBinary: async () => {
+          lookups += 1;
+          return undefined;
+        },
+      },
+    });
+    managers.push(manager);
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await expect(manager.ensureSession(DEVICE)).rejects.toMatchObject({
+        code: 'TOOL_MISSING',
+      });
+    }
+
+    expect(lookups).toBe(2);
+  });
+
+  it('removes a stale socket directory whose owning process is gone', async () => {
+    const server = await startServer({ transport: 'uds' });
+    const deadPid = findDeadProcessId();
+    const staleDirectory = path.join(hostTemporaryDirectory(), `agent-device-idb-${deadPid}-stale`);
+    await mkdir(staleDirectory, { recursive: true });
+    const manager = new IdbCompanionManager({
+      env: {},
+      transport: 'uds',
+      deps: {
+        resolveBinary: async () => ({ path: BINARY_PATH, source: 'env' }),
+        spawnCompanion: () => {
+          const fake = createFakeCompanion();
+          fake.ready(server.endpoint);
+          return fake.handle;
+        },
+      },
+    });
+    managers.push(manager);
+
+    try {
+      await manager.ensureSession(DEVICE);
+      expect(hostFileExistsSync(staleDirectory)).toBe(false);
+    } finally {
+      await rm(staleDirectory, { recursive: true, force: true });
+    }
+  });
+});
+
+function createConnectTimeoutClient(connectTimeouts: number[]): GrpcHttp2Client {
+  return {
+    unary: async (_method: string, _request: Buffer, options?: { timeoutMs?: number }) => {
+      connectTimeouts.push(options?.timeoutMs ?? 0);
+      throw new Error('connect timed out');
+    },
+    destroy: () => undefined,
+    onClose: () => () => undefined,
+    isClosed: () => false,
+  } as unknown as GrpcHttp2Client;
+}
+
+async function rejectionError(promise: Promise<unknown>): Promise<AppError> {
+  try {
+    await promise;
+  } catch (error) {
+    if (error instanceof AppError) return error;
+    throw error;
+  }
+  throw new Error('Expected the promise to reject');
+}
+
+function findDeadProcessId(): number {
+  for (let pid = 60_001; pid < 70_000; pid += 1) {
+    try {
+      process.kill(pid, 0);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ESRCH') return pid;
+    }
+  }
+  throw new Error('No unused process id found for the stale-socket test');
+}
 
 function ignoreError(): void {
   return undefined;

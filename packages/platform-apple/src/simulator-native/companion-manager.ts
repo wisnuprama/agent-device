@@ -3,8 +3,13 @@ import path from 'node:path';
 
 import { runCmdBackground } from '@agent-device/host-kit/command';
 import { emitDiagnostic } from '@agent-device/host-kit/diagnostics';
-import { makeHostTemporaryDirectory, removeHostPath } from '@agent-device/host-kit/host-file';
-import { hostProcessId, signalProcessGroupBestEffort } from '@agent-device/host-kit/process';
+import {
+  hostTemporaryDirectory,
+  makeHostTemporaryDirectory,
+  readHostDirectory,
+  removeHostPath,
+} from '@agent-device/host-kit/host-file';
+import { hostProcessId, isProcessAlive } from '@agent-device/host-kit/process';
 import { settleWithin } from '@agent-device/host-kit/settle-within';
 import type { DeviceInfo } from '@agent-device/kernel/device';
 import {
@@ -49,8 +54,14 @@ const MAX_UDS_SOCKET_PATH_BYTES = 100;
 /** How long a failed start refuses a new spawn for the same session, by default. */
 const DEFAULT_FAILED_START_COOLDOWN_MS = 30_000;
 
+/** How long an absent companion binary is remembered before the host is searched again. */
+const DEFAULT_BINARY_NOT_FOUND_CACHE_TTL_MS = 5_000;
+
 /** The host the companion's TCP gRPC endpoint listens on. */
 const COMPANION_TCP_HOST = '127.0.0.1';
+
+/** The only gRPC bind addresses that cannot expose the companion beyond this host. */
+const LOOPBACK_BIND_ADDRESSES = new Set(['127.0.0.1', '::1', '[::1]']);
 
 /** One companion process exit: its code, its signal, and the spawn failure when it never started. */
 export type IdbCompanionExit = Readonly<{
@@ -60,17 +71,14 @@ export type IdbCompanionExit = Readonly<{
   message?: string;
 }>;
 
-/**
- * One live `idb_companion` child as the manager sees it. A test supplies its own handle, so the
- * manager never has to spawn a real binary to exercise startup, eviction, or shutdown.
- */
+/** One live `idb_companion` child. A test supplies its own handle, so no real spawn is needed. */
 export type IdbCompanionProcessHandle = Readonly<{
   pid: number;
   /** Receives each stdout line the companion writes during startup; returns an unsubscribe. */
   onStdoutLine: (listener: (line: string) => void) => () => void;
   /** Settles once when the process ends; it never rejects. */
   exited: Promise<IdbCompanionExit>;
-  /** Sends one signal to the process group, then to the process itself. */
+  /** Sends one signal to the process itself. */
   signal: (signal: NodeJS.Signals) => void;
   isAlive: () => boolean;
   /** The tail of what the process wrote to stderr, for a start failure's details. */
@@ -86,10 +94,7 @@ export type IdbCompanionSpawnRequest = Readonly<{
   socketPath: string;
 }>;
 
-/**
- * Host seams a caller may replace in tests: the binary lookup, the process spawner, the gRPC
- * client factory, the UDS scratch directory, and the startup budget.
- */
+/** Host seams a caller may replace in tests: binary lookup, spawner, client, socket dir, budget. */
 export type IdbCompanionSpawnDeps = Readonly<{
   resolveBinary?: (env: Readonly<EnvMap>) => Promise<ResolvedIdbCompanionBinary | undefined>;
   spawnCompanion?: (
@@ -129,6 +134,8 @@ export type IdbCompanionManagerOptions = Readonly<{
    * cannot be respawned once per request. Omit for 30 s; `0` disables the cooldown.
    */
   failedStartCooldownMs?: number;
+  /** How long an absent binary is remembered before searching again. Omit for 5 s; `0` disables. */
+  binaryNotFoundCacheTtlMs?: number;
 }>;
 
 /** One failed start, kept until its cooldown ends or the session is evicted. */
@@ -146,10 +153,9 @@ type CompanionEntry = {
 };
 
 /**
- * Owns one persistent `idb_companion` process and one persistent gRPC client per
- * `(udid, simulatorSetPath)`. Concurrent callers for the same simulator join one startup, a
- * process exit or a closed HTTP/2 session evicts the dead session, and shutdown terminates every
- * process it started, including one still starting.
+ * Owns one persistent `idb_companion` process and gRPC client per `(udid, simulatorSetPath)`.
+ * Concurrent callers join one startup, a process exit or closed client evicts the session, and
+ * shutdown terminates every process it started, including one still starting.
  */
 export class IdbCompanionManager {
   private readonly env: Readonly<EnvMap>;
@@ -169,8 +175,12 @@ export class IdbCompanionManager {
   private readonly startups = new Map<string, Promise<IdbCompanionSession>>();
   private readonly processes = new Set<IdbCompanionProcessHandle>();
   private readonly failedStarts = new Map<string, FailedStart>();
+  private readonly rejectedTcpBinaries = new Map<string, AppError>();
   private readonly failedStartCooldownMs: number;
-  private shuttingDown = false;
+  private readonly binaryNotFoundCacheTtlMs: number;
+  private binaryNotFoundAtMs: number | undefined;
+  private staleSocketDirectoriesSwept = false;
+  private closed = false;
   private shutdownPromise: Promise<void> | undefined;
 
   constructor(options: IdbCompanionManagerOptions) {
@@ -181,6 +191,8 @@ export class IdbCompanionManager {
     this.startupTimeoutMs =
       deps?.startupTimeoutMs ?? options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS;
     this.failedStartCooldownMs = options.failedStartCooldownMs ?? DEFAULT_FAILED_START_COOLDOWN_MS;
+    this.binaryNotFoundCacheTtlMs =
+      options.binaryNotFoundCacheTtlMs ?? DEFAULT_BINARY_NOT_FOUND_CACHE_TTL_MS;
     this.resolveBinary = deps?.resolveBinary ?? resolveIdbCompanionBinary;
     this.spawnCompanion = deps?.spawnCompanion ?? spawnCompanionProcess;
     this.connectClient = deps?.connectClient ?? ((endpoint) => new GrpcHttp2Client(endpoint));
@@ -190,15 +202,40 @@ export class IdbCompanionManager {
 
   /**
    * Returns the live session for `device`, starting one when none is live. Concurrent callers for
-   * the same simulator join one startup; a caller's own abort or budget only stops waiting, never a
-   * startup another caller still needs.
+   * the same simulator join one startup; a caller's own abort or budget only stops waiting.
    */
   async ensureSession(
     device: DeviceInfo,
     options: IdbCompanionSessionOptions = {},
   ): Promise<IdbCompanionSession> {
+    return await this.ensureSessionFor(device, options, true);
+  }
+
+  /**
+   * Best-effort pre-warm for `device`: a missing binary or a failed start is a debug diagnostic,
+   * never a failure. A speculative warm never records the failed-start cooldown.
+   */
+  async warm(device: DeviceInfo): Promise<IdbCompanionSession | undefined> {
+    if (this.closed) return undefined;
+    try {
+      return await this.ensureSessionFor(device, {}, false);
+    } catch (error) {
+      emitDiagnostic({
+        level: 'debug',
+        phase: 'ios_simulator_companion_prewarm_failed',
+        data: { deviceId: device.id, error: errorMessage(error) },
+      });
+      return undefined;
+    }
+  }
+
+  private async ensureSessionFor(
+    device: DeviceInfo,
+    options: IdbCompanionSessionOptions,
+    recordFailedStart: boolean,
+  ): Promise<IdbCompanionSession> {
     options.signal?.throwIfAborted();
-    if (this.shuttingDown) {
+    if (this.closed) {
       throw companionUnavailableError('The idb_companion manager is shut down.', {
         udid: device.id,
       });
@@ -214,31 +251,17 @@ export class IdbCompanionManager {
     const inFlight = this.startups.get(key);
     if (inFlight !== undefined) return await awaitStartupWithin(inFlight, options);
 
-    const startup = this.startSession(key, address.udid, address.simulatorSetPath);
+    if (this.hasFreshBinaryNotFound()) throw binaryNotFoundError(address.udid);
+
+    const startup = this.startSession(key, address.udid, address.simulatorSetPath, {
+      recordFailedStart,
+    });
     this.startups.set(key, startup);
     void startup.then(
       () => this.forgetStartup(key, startup),
       () => this.forgetStartup(key, startup),
     );
     return await awaitStartupWithin(startup, options);
-  }
-
-  /**
-   * Best-effort pre-warm for `device`. A missing binary or a failed start is a debug diagnostic,
-   * never a failure, so a caller may warm on open without risking the open.
-   */
-  async warm(device: DeviceInfo): Promise<IdbCompanionSession | undefined> {
-    if (this.shuttingDown) return undefined;
-    try {
-      return await this.ensureSession(device);
-    } catch (error) {
-      emitDiagnostic({
-        level: 'debug',
-        phase: 'ios_simulator_companion_prewarm_failed',
-        data: { deviceId: device.id, error: errorMessage(error) },
-      });
-      return undefined;
-    }
   }
 
   /** The session already running for `device`, or `undefined` when none is live. */
@@ -260,13 +283,15 @@ export class IdbCompanionManager {
    * `SIGKILL` after a short grace, and removes the UDS scratch directories it created.
    */
   async shutdown(): Promise<void> {
-    this.shuttingDown = true;
+    this.closed = true;
     this.shutdownPromise ??= this.performShutdown();
     await this.shutdownPromise;
   }
 
   private async performShutdown(): Promise<void> {
-    this.shuttingDown = true;
+    this.closed = true;
+    this.binaryNotFoundAtMs = undefined;
+    this.rejectedTcpBinaries.clear();
     const startups = [...this.startups.values()];
     this.startups.clear();
     // Await in-flight startups inside the termination grace, so a child they spawn is tracked
@@ -308,15 +333,32 @@ export class IdbCompanionManager {
     key: string,
     udid: string,
     simulatorSetPath: string | undefined,
+    options: Readonly<{ recordFailedStart: boolean }>,
   ): Promise<IdbCompanionSession> {
     const binary = await this.resolveBinary(this.env);
-    if (binary === undefined) throw binaryNotFoundError(udid);
+    if (binary === undefined) {
+      this.rememberBinaryNotFound();
+      throw binaryNotFoundError(udid);
+    }
+    this.binaryNotFoundAtMs = undefined;
+
+    if (this.transport === 'tcp') {
+      const rejected = this.rejectedTcpBinaries.get(binary.path);
+      if (rejected !== undefined) throw rejected;
+    }
 
     const cached = this.failedStarts.get(key);
     if (cached !== undefined && cached.binaryPath !== binary.path) this.failedStarts.delete(key);
 
-    const socketDirectory =
-      this.transport === 'uds' ? await this.createSocketDirectory(udid) : undefined;
+    // One shared deadline covers endpoint discovery and connect; caller budgets wait separately.
+    const totalTimeoutMs = this.startupTimeoutMs;
+    const deadline = Date.now() + totalTimeoutMs;
+
+    let socketDirectory: string | undefined;
+    if (this.transport === 'uds') {
+      await this.sweepStaleSocketDirectoriesOnce();
+      socketDirectory = await this.createSocketDirectory(udid);
+    }
     const socketPath = socketDirectory === undefined ? '' : path.join(socketDirectory, 'grpc.sock');
     const transport = this.resolveTransportFor(socketPath);
     const args = buildCompanionArgs({
@@ -339,10 +381,10 @@ export class IdbCompanionManager {
       });
       handle = spawned;
       this.trackProcess(spawned);
-      const endpoint = await this.awaitEndpoint(spawned, udid);
+      const endpoint = await this.awaitEndpoint(spawned, udid, totalTimeoutMs, deadline);
       client = this.connectClient(endpoint);
-      const info = await this.connectCompanion(client, udid);
-      if (this.shuttingDown) {
+      const info = await this.connectCompanion(client, udid, deadline);
+      if (this.closed) {
         throw companionUnavailableError('The idb_companion manager is shut down.', { udid });
       }
       const session: IdbCompanionSession = Object.freeze({
@@ -377,18 +419,21 @@ export class IdbCompanionManager {
       if (socketDirectory !== undefined) {
         await this.removeSocketDirectory(socketDirectory).catch(ignoreError);
       }
-      this.recordFailedStart(key, binary.path, error, udid);
-      throw error;
+      // A first connect failure reached no device, so `auto` may fall back instead of surfacing it.
+      const failure = classifyStartFailure(error, udid, binary.path);
+      if (isUnsafeTcpBindError(failure)) {
+        this.rejectedTcpBinaries.set(binary.path, failure);
+      } else if (options.recordFailedStart && !isStartCancellation(failure)) {
+        this.recordFailedStart(key, binary.path, failure, udid);
+      }
+      throw failure;
     }
   }
 
-  /**
-   * Records one failed start so the next request within the cooldown fails at once. A caller
-   * cancellation, a shutdown, or a missing binary is not a failed spawn and is never cached.
-   */
+  /** Records one failed start so the next request inside the cooldown fails at once. */
   private recordFailedStart(key: string, binaryPath: string, error: unknown, udid: string): void {
     if (this.failedStartCooldownMs <= 0) return;
-    if (this.shuttingDown || isRequestCanceledError(error)) return;
+    if (this.closed || isRequestCanceledError(error)) return;
     const failure =
       error instanceof AppError &&
       error.details?.reason === SIMULATOR_NATIVE_REASONS.companionStartFailed.reason
@@ -398,6 +443,21 @@ export class IdbCompanionManager {
       key,
       Object.freeze({ failedAtMs: Date.now(), binaryPath, error: failure }),
     );
+  }
+
+  /** Remembers an absent binary for a short window to avoid rescanning PATH on every call. */
+  private rememberBinaryNotFound(): void {
+    if (this.binaryNotFoundCacheTtlMs <= 0) return;
+    this.binaryNotFoundAtMs = Date.now();
+  }
+
+  private hasFreshBinaryNotFound(): boolean {
+    if (this.binaryNotFoundCacheTtlMs <= 0 || this.binaryNotFoundAtMs === undefined) return false;
+    if (Date.now() - this.binaryNotFoundAtMs >= this.binaryNotFoundCacheTtlMs) {
+      this.binaryNotFoundAtMs = undefined;
+      return false;
+    }
+    return true;
   }
 
   /** The cached failure while its cooldown runs; an expired entry is dropped on the way out. */
@@ -426,7 +486,7 @@ export class IdbCompanionManager {
     this.processes.add(handle);
     const forget = () => this.processes.delete(handle);
     void handle.exited.then(forget, forget);
-    if (this.shuttingDown) void this.stopProcess(handle);
+    if (this.closed) void this.stopProcess(handle);
   }
 
   private observeSessionDeath(
@@ -465,24 +525,31 @@ export class IdbCompanionManager {
   private async awaitEndpoint(
     handle: IdbCompanionProcessHandle,
     udid: string,
+    totalTimeoutMs: number,
+    deadline: number,
   ): Promise<GrpcEndpoint> {
     const readiness = readReadyEndpoint(handle, udid);
-    const outcome = await settleWithin(() => readiness, this.startupTimeoutMs);
+    const remaining = remainingBudgetMs(deadline);
+    const outcome = await settleWithin(() => readiness, remaining);
     if (outcome.kind === 'deadline') {
       throw companionStartFailedError(
-        `idb_companion did not report a gRPC endpoint within ${this.startupTimeoutMs}ms`,
+        `idb_companion did not report a gRPC endpoint within ${totalTimeoutMs}ms`,
         undefined,
-        { udid, timeoutMs: this.startupTimeoutMs, ...readStderrTail(handle) },
+        { udid, timeoutMs: totalTimeoutMs, ...readStderrTail(handle) },
       );
     }
     return outcome.value;
   }
 
-  private async connectCompanion(client: GrpcHttp2Client, udid: string): Promise<IdbCompanionInfo> {
+  private async connectCompanion(
+    client: GrpcHttp2Client,
+    udid: string,
+    deadline: number,
+  ): Promise<IdbCompanionInfo> {
     const response = await client.unary(
       IDB_METHODS.connect,
       encodeIdbConnectRequest({ metadata: {} }),
-      { timeoutMs: this.startupTimeoutMs },
+      { timeoutMs: remainingBudgetMs(deadline) },
     );
     const info = decodeIdbConnectResponse(response).companion;
     if (info === undefined) {
@@ -496,12 +563,29 @@ export class IdbCompanionManager {
     return info;
   }
 
+  /** Removes socket directories a dead earlier process left behind, once per manager, best-effort. */
+  private async sweepStaleSocketDirectoriesOnce(): Promise<void> {
+    if (this.staleSocketDirectoriesSwept) return;
+    this.staleSocketDirectoriesSwept = true;
+    const directory = hostTemporaryDirectory();
+    const entries = await readHostDirectory(directory).catch(() => []);
+    const currentPid = hostProcessId();
+    await Promise.all(
+      entries.map(async (entry) => {
+        const match = /^agent-device-idb-(\d+)-/.exec(entry);
+        const pid = match === null ? 0 : Number(match[1]);
+        if (pid <= 0 || pid === currentPid || isProcessAlive(pid)) return;
+        await this.removeSocketDirectory(path.join(directory, entry)).catch(ignoreError);
+      }),
+    );
+  }
+
   private async stopProcess(handle: IdbCompanionProcessHandle): Promise<void> {
     if (!handle.isAlive()) return;
-    sendSignal(handle, 'SIGTERM');
+    handle.signal('SIGTERM');
     const stopped = await settleWithin(() => handle.exited, TERMINATION_GRACE_MS);
     if (stopped.kind === 'settled') return;
-    sendSignal(handle, 'SIGKILL');
+    handle.signal('SIGKILL');
     await settleWithin(() => handle.exited, TERMINATION_GRACE_MS);
   }
 }
@@ -524,6 +608,14 @@ export function idbCompanionSessionKey(
 ): string {
   const base = `${udid}\u0000${simulatorSetPath ?? ''}`;
   return developerDir === undefined ? base : `${base}\u0000${developerDir}`;
+}
+
+/**
+ * Reads one companion ready line: a JSON object that names `grpc_port` (a positive integer, so the
+ * endpoint is TCP) or `grpc_path` (a non-empty socket path). Any other line yields `undefined`.
+ */
+export function parseCompanionReadyLine(line: string): GrpcEndpoint | undefined {
+  return readCompanionReadyLine(line)?.endpoint;
 }
 
 /** The companion argv for one simulator and transport, in the order idb_companion expects. */
@@ -554,12 +646,10 @@ export function buildCompanionArgs(
   ];
 }
 
-/**
- * Reads one companion ready line: a JSON object that names `grpc_port` (a positive integer, so
- * the endpoint is TCP) or `grpc_path` (a non-empty socket path, so the endpoint is UDS). Any other
- * line, including the companion's ordinary log output, yields `undefined`.
- */
-export function parseCompanionReadyLine(line: string): GrpcEndpoint | undefined {
+/** One parsed ready line: the endpoint plus, in TCP mode, the addresses the companion bound. */
+function readCompanionReadyLine(
+  line: string,
+): Readonly<{ endpoint: GrpcEndpoint; bindAddresses: readonly string[] | undefined }> | undefined {
   const trimmed = line.trim();
   if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return undefined;
   let payload: unknown;
@@ -572,21 +662,41 @@ export function parseCompanionReadyLine(line: string): GrpcEndpoint | undefined 
   const record = payload as Record<string, unknown>;
   const port = record['grpc_port'];
   if (typeof port === 'number' && Number.isInteger(port) && port > 0 && port <= 65535) {
-    return Object.freeze({ kind: 'tcp', host: COMPANION_TCP_HOST, port });
+    return Object.freeze({
+      endpoint: Object.freeze({ kind: 'tcp', host: COMPANION_TCP_HOST, port }),
+      bindAddresses: readStringList(record['grpc_bind_addresses']),
+    });
   }
   const socketPath = record['grpc_path'];
   if (typeof socketPath === 'string' && socketPath.trim().length > 0) {
-    return Object.freeze({ kind: 'uds', socketPath });
+    return Object.freeze({
+      endpoint: Object.freeze({ kind: 'uds', socketPath }),
+      bindAddresses: undefined,
+    });
   }
   return undefined;
 }
 
-/** The default spawner: one detached companion child whose stdout drives readiness. */
+function readStringList(value: unknown): readonly string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  return Object.freeze(value.filter((entry): entry is string => typeof entry === 'string'));
+}
+
+/** Whether every address in the list is loopback, and the list is non-empty. */
+function isLoopbackBindList(addresses: readonly string[] | undefined): boolean {
+  if (addresses === undefined || addresses.length === 0) return false;
+  return addresses.every((address) => LOOPBACK_BIND_ADDRESSES.has(address.toLowerCase()));
+}
+
+/**
+ * Spawns one companion in this process's group, so a parent group kill reaches it, and unrefs it
+ * once its ready line arrives so an idle companion never keeps the Node/CLI process alive.
+ */
 function spawnCompanionProcess(request: IdbCompanionSpawnRequest): IdbCompanionProcessHandle {
   const started = runCmdBackground(request.binaryPath, request.args, {
     allowFailure: true,
     captureOutput: false,
-    detached: true,
+    detached: false,
     env: { ...request.env },
   });
   const child = started.child;
@@ -594,6 +704,19 @@ function spawnCompanionProcess(request: IdbCompanionSpawnRequest): IdbCompanionP
   const listeners = new Set<(line: string) => void>();
   let buffered = '';
   let stderrTail = '';
+  let released = false;
+
+  const releaseForExit = (): void => {
+    if (released) return;
+    released = true;
+    unrefQuietly(child.stdout as { unref?: () => void } | null);
+    unrefQuietly(child.stderr as { unref?: () => void } | null);
+    try {
+      child.unref?.();
+    } catch {
+      // A child that already exited has nothing to unref.
+    }
+  };
 
   child.stdout?.setEncoding('utf8');
   child.stdout?.on('data', (chunk: string | Buffer) => {
@@ -603,6 +726,7 @@ function spawnCompanionProcess(request: IdbCompanionSpawnRequest): IdbCompanionP
       const line = buffered.slice(0, newlineIndex);
       buffered = buffered.slice(newlineIndex + 1);
       for (const listener of Array.from(listeners)) notifyLine(listener, line);
+      if (parseCompanionReadyLine(line) !== undefined) releaseForExit();
       newlineIndex = buffered.indexOf('\n');
     }
     if (buffered.length > MAX_READY_LINE_BYTES) {
@@ -644,7 +768,6 @@ function spawnCompanionProcess(request: IdbCompanionSpawnRequest): IdbCompanionP
     },
     exited,
     signal: (signal) => {
-      if (signalProcessGroupBestEffort(pid, signal)) return;
       try {
         child.kill(signal);
       } catch {
@@ -667,11 +790,14 @@ function readReadyEndpoint(handle: IdbCompanionProcessHandle, udid: string): Pro
     unsubscribe();
     resolve(endpoint);
   };
-  const fail = (message: string, cause?: unknown): void => {
+  const rejectWith = (error: AppError): void => {
     if (settled) return;
     settled = true;
     unsubscribe();
-    reject(
+    reject(error);
+  };
+  const fail = (message: string, cause?: unknown): void => {
+    rejectWith(
       companionStartFailedError(message, cause, {
         udid,
         pid: handle.pid,
@@ -680,8 +806,27 @@ function readReadyEndpoint(handle: IdbCompanionProcessHandle, udid: string): Pro
     );
   };
   unsubscribe = handle.onStdoutLine((line) => {
-    const endpoint = parseCompanionReadyLine(line);
-    if (endpoint !== undefined) finish(endpoint);
+    const ready = readCompanionReadyLine(line);
+    if (ready === undefined) return;
+    if (ready.endpoint.kind === 'tcp' && !isLoopbackBindList(ready.bindAddresses)) {
+      // Homebrew idb_companion 1.1.8 ignores --grpc-bind-address and binds every interface while
+      // reporting no address list. Serving that endpoint would expose the simulator to the LAN.
+      rejectWith(
+        companionStartFailedError(
+          'idb_companion exposed its gRPC endpoint beyond this host',
+          undefined,
+          {
+            udid,
+            pid: handle.pid,
+            grpcBindAddresses: ready.bindAddresses ?? [],
+            ...readStderrTail(handle),
+          },
+          'Use the UDS transport, or install a bundled idb_companion that honors --grpc-bind-address. Homebrew idb_companion 1.1.8 ignores it and binds every interface.',
+        ),
+      );
+      return;
+    }
+    finish(ready.endpoint);
   });
   void handle.exited.then(
     (exit) => {
@@ -699,8 +844,7 @@ function readReadyEndpoint(handle: IdbCompanionProcessHandle, udid: string): Pro
 /** The stderr tail of one starting companion, as error detail entries; empty when absent. */
 function readStderrTail(handle: IdbCompanionProcessHandle): Readonly<Record<string, string>> {
   const tail = handle.stderrTail?.();
-  if (tail === undefined || tail.length === 0) return {};
-  return { stderr: tail };
+  return tail === undefined || tail.length === 0 ? {} : { stderr: tail };
 }
 
 /**
@@ -747,11 +891,43 @@ async function defaultSocketDirectory(_udid: string): Promise<string> {
   return await makeHostTemporaryDirectory(`agent-device-idb-${hostProcessId()}-`);
 }
 
-function sendSignal(handle: IdbCompanionProcessHandle, signal: NodeJS.Signals): void {
+/** The budget left before `deadline`, at least 1 ms so a spent budget still yields a timeout. */
+const remainingBudgetMs = (deadline: number): number => Math.max(1, deadline - Date.now());
+
+/** Whether `error` rejected a TCP companion whose bind addresses were missing or non-loopback. */
+function isUnsafeTcpBindError(error: unknown): error is AppError {
+  return error instanceof AppError && Array.isArray(error.details?.grpcBindAddresses);
+}
+
+/**
+ * Classifies a pre-session failure: a cancellation keeps its identity, a typed start or shutdown
+ * refusal keeps its hint, and every other failure becomes a start failure so `auto` can fall back.
+ */
+function classifyStartFailure(error: unknown, udid: string, binaryPath: string): unknown {
+  if (isStartCancellation(error)) return error;
+  if (error instanceof AppError) {
+    const reason = error.details?.reason;
+    if (
+      reason === SIMULATOR_NATIVE_REASONS.companionStartFailed.reason ||
+      reason === SIMULATOR_NATIVE_REASONS.companionUnavailable.reason
+    ) {
+      return error;
+    }
+  }
+  return companionStartFailedError(errorMessage(error), error, { udid, binaryPath });
+}
+
+/** Whether a failure is a caller abort or cancellation, whichever layer raised it. */
+function isStartCancellation(error: unknown): boolean {
+  if (isRequestCanceledError(error)) return true;
+  return error instanceof Error && error.name === 'AbortError';
+}
+
+function unrefQuietly(handle: { unref?: () => void } | null | undefined): void {
   try {
-    handle.signal(signal);
+    handle?.unref?.();
   } catch {
-    // A process that already exited still settles its own exit promise.
+    // A stream without an unref, or one already released, needs no release.
   }
 }
 
@@ -763,11 +939,10 @@ function notifyLine(listener: (line: string) => void, line: string): void {
   }
 }
 
-function describeEndpoint(endpoint: GrpcEndpoint): string {
-  return endpoint.kind === 'tcp'
+const describeEndpoint = (endpoint: GrpcEndpoint): string =>
+  endpoint.kind === 'tcp'
     ? `tcp://${endpoint.host}:${endpoint.port}`
     : `unix://${endpoint.socketPath}`;
-}
 
 function binaryNotFoundError(udid: string): AppError {
   return simulatorNativeError(
@@ -795,16 +970,17 @@ function companionStartFailedError(
   message: string,
   cause?: unknown,
   details?: AppErrorDetails,
+  hint?: string,
 ): AppError {
   return simulatorNativeError('COMMAND_FAILED', message, {
     reason: SIMULATOR_NATIVE_REASONS.companionStartFailed.reason,
     dispatched: 'no',
     cause,
     details,
-    hint: 'Check the companion log line for this simulator, then retry or use the XCTest backend.',
+    hint:
+      hint ??
+      'Check the companion log line for this simulator, then retry or use the XCTest backend.',
   });
 }
 
-function ignoreError(): void {
-  return undefined;
-}
+function ignoreError(): void {}

@@ -468,9 +468,24 @@ export function createApplePlatformRuntime(host: PlatformRuntimeHost): PlatformR
  */
 const liveSimulatorNativeHolders = new Set<symbol>();
 
+/** True after the last live Apple runtime released the pool, until a new runtime holds it. */
+let simulatorNativePoolReleased = false;
+
 function holdSimulatorNativeCompanions(): symbol {
   const holder = Symbol('apple-platform-runtime');
   liveSimulatorNativeHolders.add(holder);
+  if (simulatorNativePoolReleased) {
+    // The native module is loaded already (it closed the pool), so this costs no cold import. A
+    // runtime that released again before the import settled keeps the pool closed.
+    simulatorNativePoolReleased = false;
+    void import('./simulator-native/index.ts')
+      .then(({ reopenSharedSimulatorNativePool }) => {
+        if (!simulatorNativePoolReleased && liveSimulatorNativeHolders.size > 0) {
+          reopenSharedSimulatorNativePool();
+        }
+      })
+      .catch(() => {});
+  }
   return holder;
 }
 
@@ -485,6 +500,9 @@ async function releaseSimulatorNativeCompanions(holder: symbol): Promise<void> {
     await import('./simulator-native/index.ts');
   // A runtime created while the module loaded owns the pool now.
   if (liveSimulatorNativeHolders.size > 0) return;
+  // The release closes the pool synchronously before it stops the companions, so a late
+  // fire-and-forget warm cannot start a companion that no runtime will stop.
+  simulatorNativePoolReleased = true;
   await releaseSimulatorNativeRuntimeOwner(registerSimulatorNativeRuntimeOwner());
 }
 

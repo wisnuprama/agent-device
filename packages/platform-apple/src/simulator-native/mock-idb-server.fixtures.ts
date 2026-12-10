@@ -74,6 +74,34 @@ const GRPC_RESPONSE_HEADERS = { ':status': 200, 'content-type': 'application/grp
 /** How a mock companion exposes its gRPC endpoint. */
 export type MockIdbServerTransport = 'tcp' | 'uds';
 
+/**
+ * The `grpc_bind_addresses` a TCP mock companion reports in its ready line. The default is the
+ * loopback list a safe companion reports; `null` omits the field, as Homebrew idb_companion 1.1.8
+ * does, and any other list is reproduced verbatim.
+ */
+export type MockIdbBindAddresses = readonly string[] | null;
+
+/** The bind list a compliant TCP mock companion reports. */
+export const MOCK_LOOPBACK_BIND_ADDRESSES: readonly string[] = Object.freeze(['127.0.0.1']);
+
+/**
+ * Builds the ready line one mock companion writes on startup. A TCP endpoint carries
+ * `grpc_bind_addresses` unless the caller passes `null`, so a regression test can reproduce a
+ * Homebrew v1.1.8 companion that omits it.
+ */
+export function mockCompanionReadyLine(
+  endpoint: GrpcEndpoint,
+  grpcBindAddresses: MockIdbBindAddresses = MOCK_LOOPBACK_BIND_ADDRESSES,
+): string {
+  if (endpoint.kind === 'uds') {
+    return JSON.stringify({ grpc_path: endpoint.socketPath });
+  }
+  return JSON.stringify({
+    grpc_port: endpoint.port,
+    ...(grpcBindAddresses === null ? {} : { grpc_bind_addresses: grpcBindAddresses }),
+  });
+}
+
 /** One RPC the mock received: its path, the request headers, and the raw request messages. */
 export type MockIdbRpcCall = {
   method: string;
@@ -115,6 +143,8 @@ export type MockIdbServerOptions = Readonly<{
   failMessage?: string;
   /** Fails after this many request messages; `0` answers trailers-only at once. */
   failAfterMessages?: number;
+  /** The `grpc_bind_addresses` a TCP ready line reports; `null` omits the field. */
+  grpcBindAddresses?: MockIdbBindAddresses;
 }>;
 
 /** One running mock companion and every call it recorded. */
@@ -146,6 +176,8 @@ export type MockIdbServerHandle = Readonly<{
   recordedSetHingeAngles: IdbSetHingeAngleRequest[];
   /** Stops the server, every session and stream it owns, and removes its socket file. */
   close: () => Promise<void>;
+  /** The ready line a TCP/UDS companion writes, including its default loopback bind list. */
+  companionReadyLine: string;
 }>;
 
 type StreamResponder = Readonly<{
@@ -504,6 +536,12 @@ export async function startMockIdbServer(
     endpoint,
     transport,
     socketPath,
+    companionReadyLine: mockCompanionReadyLine(
+      endpoint,
+      options.grpcBindAddresses === undefined
+        ? MOCK_LOOPBACK_BIND_ADDRESSES
+        : options.grpcBindAddresses,
+    ),
     recordedCalls,
     recordedHidEvents,
     recordedVideoStarts,

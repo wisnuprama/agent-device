@@ -9,7 +9,7 @@ import {
 } from '@agent-device/kernel/errors';
 
 import type { IdbCompanionSession } from './companion-manager.ts';
-import { GRPC_STATUS } from './grpc-http2.ts';
+import { GRPC_STATUS, type GrpcHttp2Client } from './grpc-http2.ts';
 import { IdbSimulatorClient } from './idb-client.ts';
 import {
   IDB_HID_BUTTON_TYPES,
@@ -452,3 +452,90 @@ describe('IdbSimulatorClient transport selection', () => {
     expect(session.key).toBe('MOCK-IDB-UDID\u0000/tmp/Foldable.simulatorset');
   });
 });
+
+describe('IdbSimulatorClient Homebrew v1.1.8 HID refusals', () => {
+  it.each([
+    ['pinch', (client: IdbSimulatorClient) => client.pinch({ x: 10, y: 20 }, 1.5)],
+    ['shake', (client: IdbSimulatorClient) => client.shake()],
+  ])('classifies an INVALID_ARGUMENT refusal of %s as unsupported', async (_label, call) => {
+    const { client } = await setup({
+      failMethod: IDB_METHODS.hid,
+      failStatus: GRPC_STATUS.INVALID_ARGUMENT,
+      failMessage: 'Unrecognized request.event',
+      failAfterMessages: 1,
+    });
+
+    const error = await expectAppErrorRejection(call(client));
+
+    expect(error.code).toBe('UNSUPPORTED_OPERATION');
+    expect(error.details).toMatchObject({
+      reason: 'idb_operation_unsupported',
+      dispatched: 'no',
+      grpcStatus: GRPC_STATUS.INVALID_ARGUMENT,
+    });
+  });
+
+  it('does not reclassify a generic multi-event INVALID_ARGUMENT as undispatched', async () => {
+    const { client } = await setup({
+      failMethod: IDB_METHODS.hid,
+      failStatus: GRPC_STATUS.INVALID_ARGUMENT,
+      failMessage: 'Unrecognized request.event',
+      failAfterMessages: 2,
+    });
+
+    const error = await expectAppErrorRejection(client.tap(10, 20));
+
+    expect(error.details?.reason).toBe('idb_grpc_error');
+    expect(error.details?.dispatched).toBe('unknown');
+  });
+});
+
+describe('IdbSimulatorClient HID stream budget', () => {
+  it('derives a budget above the 15 s default from the events it sends', async () => {
+    const timeouts: number[] = [];
+    const client = new IdbSimulatorClient(
+      createTimeoutCapturingSession((timeoutMs) => timeouts.push(timeoutMs)),
+    );
+
+    await client.longPress(10, 20, 8_000);
+    await client.pressSeries(10, 20, { count: 10, intervalMs: 2_000 });
+
+    expect(timeouts[0]).toBeGreaterThan(15_000);
+    expect(timeouts[1]).toBeGreaterThan(15_000);
+  });
+
+  it('keeps an explicit timeout over the derived one', async () => {
+    const timeouts: number[] = [];
+    const client = new IdbSimulatorClient(
+      createTimeoutCapturingSession((timeoutMs) => timeouts.push(timeoutMs)),
+    );
+
+    await client.longPress(10, 20, 30_000, { timeoutMs: 4_000 });
+
+    expect(timeouts[0]).toBe(4_000);
+  });
+});
+
+/** A session whose `hid` stream records the timeout the client computed. */
+function createTimeoutCapturingSession(record: (timeoutMs: number) => void): IdbCompanionSession {
+  const stream = {
+    write: () => true,
+    end: () => undefined,
+    cancel: () => undefined,
+    response: Promise.resolve(Buffer.alloc(0)),
+  };
+  const client = {
+    clientStream: (_method: string, options: { timeoutMs?: number }) => {
+      record(options.timeoutMs ?? 0);
+      return stream;
+    },
+  } as unknown as GrpcHttp2Client;
+  return {
+    key: 'FAKE-UDID',
+    udid: 'FAKE-UDID',
+    endpoint: { kind: 'tcp', host: '127.0.0.1', port: 1 },
+    client,
+    info: {},
+    binaryPath: '/mock/idb_companion',
+  };
+}

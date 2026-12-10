@@ -2,127 +2,88 @@
 
 ## Status
 
-Accepted (bundled `idb_companion` transport for local iPhone and iPad Simulators; Mac host latency and stream verification pending).
-Mac host benchmarking and differential tests against XCTest are open gaps.
+Accepted (bundled `idb_companion` for local iPhone and iPad Simulators; Mac latency and stream verification pending).
+Mac host benchmarking and differential tests are open gaps.
 
 ## Rules at a glance
 
-1. `AGENT_DEVICE_IOS_SIMULATOR_BACKEND` selects `auto` (default), `idb`, or `xctest`.
-   Unknown values fail with `INVALID_ARGS`.
-   `auto` prefers `idb` when a companion is available.
-2. `AGENT_DEVICE_IDB_COMPANION_BIN` names an explicit bundled `idb_companion` binary.
-   Discovery also checks executable-adjacent bundle paths (for Bun single-file executables and Tauri app bundles), project bundle paths, Homebrew paths, and `PATH`.
-3. `AGENT_DEVICE_IDB_TRANSPORT` selects `auto` (default), `tcp`, or `uds`.
-   Under `auto`, Bun uses loopback TCP (`--grpc-bind-address 127.0.0.1 --grpc-port 0`) and Node.js uses a Unix domain socket (`--grpc-domain-sock`).
-   The transport varies because only the Bun runtime packages a loopback TCP listener cleanly into one executable.
-4. A pure TypeScript `node:http2` gRPC client and a zero-dependency protobuf wire codec talk directly to `idb_companion`.
-   There is no Python runtime and no native gRPC addon, so `bun build --compile` bundles cleanly.
-5. Scoped simulator sets pass `--device-set-path`.
-6. `idb_companion` starts on demand.
-   It pre-warms during `keepHot` and `open`.
-   It stops cleanly when the last live Apple platform runtime shuts down.
-   Shared controllers are keyed by backend, transport, companion binary, and Xcode selection (`DEVELOPER_DIR`).
-   A short-lived runtime that shuts down beside a live one does not stop the shared companions or their recordings.
-7. Screenshots, live video streams (`H264` and `MJPEG`), native MP4 recording, and coordinate HID interactions route through `idb_companion` when it is available.
-   The HID interactions include tap, double-tap, press series, long press (800 ms when no duration is given), timed-pan swipe, pinch, home, lock, shake, and orientation.
-   `type`, like `fill`, stays on the XCTest runner, which confirms the focused text input (`TextEntryFocusNotConfirmed`, `textEntryRoute`).
-   `IdbSimulatorClient` still exposes `HIDText` for direct callers.
-8. Existing `apple/snapshot-bridge` stays the primary local Simulator AX snapshot reader ([ADR 0004](0004-ios-snapshot-backend-strategy.md), [ADR 0038](0038-snapshot-capture-source-routing.md)).
-9. `simctl` and the XCTest runner stay the typed fallback.
-   The fallback covers an unavailable companion, `screenshot --mask=black`, `type` and `fill` text entry, `endpoint-hold` drags, non-pinch multi-finger gestures, alerts, system modals, custom-action snapshots, physical devices, and tvOS.
-10. Mutation fallback to XCTest runs only when `dispatched === 'no'` and the reason proves the companion was not reached: `idb_companion_not_found`, `idb_companion_unavailable`, `idb_companion_start_failed`, or `idb_operation_unsupported`.
-    An ambiguous failure (`dispatched === 'unknown'`), a gRPC error, a timeout, a canceled request, and a human-control refusal never fall back, so one action never double-dispatches.
-    Only `auto` falls back; an explicit `idb` selection surfaces the typed failure.
-11. Two separate human-control mechanisms exist.
-    Daemon HTTP takeover holds use the daemon `LeaseRegistry` and refuse with `human_control_active`.
-    Embedded hosts (the Shopeenator Live Device UI) use the `SimulatorNativeController.arbitrator` per-UDID lease states (`agent`, `human`, `handoff`).
-    That arbitrator refuses with `human_has_control`, and requires a fresh observation (`human_handoff_observation_required`) before an agent resumes.
-    An observation that started before the latest human request or release does not count as fresh.
+1. `AGENT_DEVICE_IOS_SIMULATOR_BACKEND` selects `auto` (default), `idb`, or `xctest`; unknown values fail with `INVALID_ARGS`; `auto` prefers `idb` when a companion is available.
+2. `AGENT_DEVICE_IDB_COMPANION_BIN` names an explicit companion; discovery also checks executable-adjacent bundles, Homebrew paths, and `PATH`; a scoped simulator set adds `--device-set-path`.
+3. `AGENT_DEVICE_IDB_TRANSPORT` selects `auto` (default), `tcp`, or `uds`; under `auto`, Bun uses loopback TCP (`--grpc-bind-address 127.0.0.1 --grpc-port 0`) and Node.js uses `--grpc-domain-sock`.
+4. A TCP endpoint must prove a loopback bind: the startup ready line must carry `grpc_bind_addresses`, with only `127.0.0.1` or `::1`. A companion that does not report it is unverified. Legacy v1.1.8 binds `::`; under `auto` it falls back to XCTest, and an explicit `idb` fails typed.
+5. A pure TypeScript `node:http2` client and a zero-dependency protobuf codec talk to the companion; `bun build --compile` needs no Python or a gRPC addon.
+6. The companion starts on demand and pre-warms during `keepHot` and `open`. Controllers are keyed by backend, transport, binary, and `DEVELOPER_DIR`. The last live runtime stops the pool after active recordings; a short-lived runtime beside a live one stops nothing.
+7. Screenshots, H.264 and MJPEG streams, and coordinate HID route through the companion: tap, double-tap, press series, long press (800 ms default), swipe, pinch, home, lock, shake, orientation.
+8. `type`, `fill`, and `focus` stay on the XCTest runner; only the runner confirms the focused input (`TextEntryFocusNotConfirmed`, `textEntryRoute`). `IdbSimulatorClient` keeps `HIDText` for direct callers.
+9. A foldable simulator keeps pointer routing and orientation on XCTest; the fold helper owns the hinge.
+10. `setOrientation` accepts `APPLIED`, `UNOBSERVABLE`, and `UNSPECIFIED`; only a refusal or a transport failure raises an error.
+11. `apple/snapshot-bridge` stays the primary AX reader ([ADR 0004](0004-ios-snapshot-backend-strategy.md), [ADR 0038](0038-snapshot-capture-source-routing.md)).
+12. `simctl` and XCTest stay the typed fallback: unavailable companion, `screenshot --mask=black`, text entry, `endpoint-hold` drags, non-pinch gestures, alerts, system modals, custom snapshots, physical devices, tvOS, and foldables.
+13. Fallback runs only on `dispatched === 'no'` with a reason that proves the companion was not reached (`idb_companion_not_found`, `idb_companion_unavailable`, `idb_companion_start_failed`, `idb_operation_unsupported`). An ambiguous failure, gRPC error, timeout, cancellation, or human-control refusal never falls back; only `auto` falls back.
+14. Under `auto`, a breaker counts consecutive companion failures per simulator and operation family: HID, screenshot, and orientation. Three consecutive gRPC errors, timeouts, or protocol breaks degrade that family. Later calls use the XCTest or `simctl` path until the pool restarts. A success resets the count, and the breaker never re-dispatches.
+15. Simulator recording stays on `simctl recordVideo` until a native recorder gets a durable identity that does not claim the shared pool; the native controller is ready on the facade.
+16. Daemon HTTP holds use `LeaseRegistry` and refuse with `human_control_active`; embedded hosts use `SimulatorControlArbitrator` (`agent`, `human`, `handoff`), refuse with `human_has_control`, and need a fresh observation (`human_handoff_observation_required`) after the latest request or release.
+17. The bundle holds the companion at `Contents/Helpers/idb_companion` and frameworks at `Contents/Frameworks`; a Mach-O file under `Contents/Resources` fails signing; the helper needs `com.apple.security.cs.disable-library-validation`.
 
 ## Context
 
-Local iPhone and iPad Simulator automation has used `simctl` for capture and the XCTest runner for interaction.
-Both paths carry avoidable cost.
-XCTest needs a build, a boot of the test bundle, and Automation Mode setup.
-XCTest also changes the device surface that a capture observes.
-`simctl` covers capture well but has no typed coordinate HID path.
+Local automation has used `simctl` for capture and XCTest for interaction.
+XCTest needs a build, a bundle boot, and Automation Mode, and it changes the surface a capture sees.
+`simctl` has no typed coordinate HID path.
 
-Meta `idb` ships a native `idb_companion` process.
-The companion speaks gRPC over a loopback socket and drives the Simulator through stable interfaces.
-It supplies fast screenshots, live H.264 and MJPEG streams, coordinated HID input, and native MP4 recording from one local process.
-It does not need a Python client, a test bundle, or Automation Mode.
+Meta `idb` ships `idb_companion`, a native process that speaks gRPC over a loopback socket and drives the Simulator through stable interfaces.
+It supplies fast screenshots, H.264 and MJPEG streams, coordinated HID, and MP4 recording without Python, a test bundle, or Automation Mode.
 
-The repository must stay portable and cheap to ship.
-A `bun build --compile` single file cannot load a native gRPC C++ addon.
-A Python runtime cannot be assumed on a user machine.
+The repository must stay portable: a compiled Bun file cannot load a native gRPC addon, and Python cannot be assumed.
+A second host process must share one companion per simulator without duplicate HID injectors.
 
 ## Decision
 
-Ship a bundled `idb_companion` binary and a pure TypeScript client for it.
-Keep the existing Simulator capture and XCTest paths as typed fallbacks.
+Ship a bundled `idb_companion` and a pure TypeScript client.
+Keep Simulator capture and XCTest as typed fallbacks.
 
-The backend selector is `AGENT_DEVICE_IOS_SIMULATOR_BACKEND` with values `auto`, `idb`, and `xctest`.
-`auto` resolves to `idb` when discovery finds a companion, and to `xctest` otherwise.
-An explicit `idb` with no companion fails with a typed error; it does not fall back silently.
-That rule covers interactions, screenshots, and recordings.
+Discovery prefers an explicit binary, then a path beside the executable, so a bundled companion wins over a host copy.
+A scoped device set passes `--device-set-path`.
 
-Discovery reads `AGENT_DEVICE_IDB_COMPANION_BIN` first.
-It then checks the executable-adjacent bundle paths, the project bundle paths, the Homebrew paths, and `PATH`.
-This order finds a bundled companion in a Bun single-file executable or a Tauri app bundle before a host copy.
+The transport is loopback TCP on Bun and a Unix domain socket on Node.js.
+A TCP listener is trusted only after its ready line reports loopback addresses, so the legacy v1.1.8 `::` bind cannot reach the wire.
 
-The transport selector is `AGENT_DEVICE_IDB_TRANSPORT` with values `auto`, `tcp`, and `uds`.
-Under `auto`, Bun uses loopback TCP with an ephemeral port, and Node.js uses a Unix domain socket.
-The client uses `node:http2` and a small protobuf codec, so it has no native dependency.
-A scoped simulator set adds `--device-set-path` so the companion addresses the same device set as the rest of the runtime.
+The companion starts on first use and pre-warms on `keepHot` and `open`.
+The last live runtime stops the pool and finalizes active recordings first.
 
-The companion lifecycle is a request-bound resource.
-It starts on first use.
-It pre-warms during `keepHot` and `open` to remove first-action latency.
-Each Apple platform runtime holds the process-lived companion pool while it is live.
-The last live runtime stops the pool during its shutdown, alongside the XCTest runner; the pool stops every active native recording first, so each MP4 is finalized.
+Capture and interaction route through the companion.
+Text entry and `focus` stay on the runner, which alone confirms the focused input.
+A foldable keeps pointer input on XCTest.
+Orientation treats `UNOBSERVABLE` and `UNSPECIFIED` as answers because older companions cannot confirm a pose.
+AX snapshots stay on `apple/snapshot-bridge`.
 
-Capture and interaction route through the companion when it is available.
-That covers screenshots, H.264 and MJPEG streams, MP4 recording, and the coordinate HID set: tap, double-tap, press series, long press, timed-pan swipe, pinch, home, lock, shake, and orientation.
-`type` stays on the XCTest runner, like `fill`.
-The runner confirms the focused text input (`TextEntryFocusNotConfirmed`, `textEntryRoute`); companion `HIDText` cannot, so it could succeed with no field focused.
-`IdbSimulatorClient` keeps `HIDText` for direct callers that own that check.
+A mutation falls back only after a decisive `dispatched === 'no'` that proves the companion was not reached, and only under `auto`.
+An ambiguous failure, gRPC error, timeout, cancellation, or human-control refusal stops the request.
+A per-simulator, per-family breaker selects the route before dispatch, so no action lands twice.
 
-The AX snapshot path does not change.
-`apple/snapshot-bridge` remains the primary reader for a local Simulator, under [ADR 0004](0004-ios-snapshot-backend-strategy.md) and [ADR 0038](0038-snapshot-capture-source-routing.md).
-
-A mutation uses the XCTest fallback only after a decisive `dispatched === 'no'` with a companion-availability or unsupported-operation reason, and only under `auto`.
-An ambiguous `dispatched === 'unknown'`, a gRPC error, a timeout, a cancellation, or a human-control refusal stops the request, so one gesture never lands twice.
-A request canceled, or taken over by a human, while the companion starts never falls through to XCTest.
-
-Daemon HTTP takeover holds stay in the daemon `LeaseRegistry` and refuse with `human_control_active`.
-Embedded hosts arbitrate through `SimulatorNativeController.arbitrator`, which keeps per-UDID lease states `agent`, `human`, and `handoff`.
-Every agent mutation on a covered simulator runs under that lease, on the companion or on XCTest.
-A human claim refuses agent actions with `human_has_control`, and with `cancelInFlight` aborts in-flight ones with the same reason.
-When an agent resumes, it must take a fresh observation (`human_handoff_observation_required`) before the next mutation.
+Recording stays on `simctl recordVideo`: the Apple runtime needs `markers` (process identity plus crash recovery), and a native recording names the shared companion, so orphan recovery would kill the pool.
+That seam, the unified lease, the Rust stream route, and durable companion ownership are deferred; [the integration guide](../projects/ios-simulator-idb/SHOPEENATOR_INTEGRATION.md) holds the plans.
 
 ## Rejected alternatives
 
-- **Custom private-API Objective-C helpers instead of Meta `idb`.**
-  They would need maintenance against each Simulator release, and they would re-implement streams and HID that `idb_companion` already provides.
-- **Python `fb-idb` CLI subprocesses.**
-  They add a Python runtime dependency and a process-per-call cost, and they break single-file bundling.
-- **Native C++ gRPC addons.**
-  `@grpc/grpc-js` and its native peer cannot load from a `bun build --compile` executable without shipping side binaries and platform variants.
-- **Replace XCTest completely.**
-  The companion cannot serve alerts, system modals, custom-action snapshots, focus-confirmed `type` and `fill` text entry, non-pinch multi-finger gestures, `screenshot --mask=black`, physical devices, or tvOS.
+- **Custom private-API Objective-C helpers instead of Meta `idb`.** They need maintenance against each Simulator release and duplicate streams and HID.
+- **Python `fb-idb` CLI subprocesses.** They add a Python dependency and a process per call, and break single-file bundling.
+- **Native C++ gRPC addons.** `@grpc/grpc-js` and its native peer cannot load from a compiled Bun file.
+- **Replace XCTest completely.** The companion cannot serve alerts, modals, custom snapshots, focus-confirmed text entry, non-pinch gestures, `screenshot --mask=black`, physical devices, or tvOS.
+- **Trust any TCP bind.** A loopback port request does not prove a loopback listener, as legacy v1.1.8 shows.
 
 ## Consequences
 
-Simulator capture and interaction become faster and need no test bundle.
-One local native process replaces several slow paths.
-The app under test no longer needs Automation Mode for the companion-covered operations.
+Capture and interaction become faster and need no test bundle; one process replaces several slow paths.
 
-The repository gains one bundled native binary and a binary-discovery order that must stay documented.
-A missing or stale companion degrades to `xctest`, and an explicit `idb` request fails loudly.
+The repository gains a bundled binary, a discovery order, a loopback check, and a bundle layout.
+A missing companion degrades to `xctest`; an explicit `idb` fails loudly.
 
-Open gaps:
+Open gaps. The deferred items and their acceptance tests are in [the integration guide](../projects/ios-simulator-idb/SHOPEENATOR_INTEGRATION.md).
 
-- Mac host latency is not yet benchmarked against `simctl` and XCTest.
-- Live H.264 and MJPEG stream delivery is not yet verified end to end on a Mac host.
-- Differential tests against XCTest for the covered HID and capture operations are pending.
-- The binary discovery order and the packaged bundle layout need a CI check on each release.
+- Mac host latency is not benchmarked against `simctl` or XCTest.
+- Live H.264 and MJPEG delivery is not verified on a Mac host.
+- Differential HID and capture tests against XCTest are pending.
+- Companion ownership is not durable across a daemon crash, and two daemons can duplicate a companion.
+- `LeaseRegistry` and the embedded arbitrator are not one source of truth; the stream is not reachable from Rust; native recording has no durable identity seam.
+- Discovery, the loopback check, and the layout need a CI check.

@@ -59,13 +59,18 @@ import { ensureBootedSimulator, readSimulatorBootState } from './simulator.ts';
 import { runSimctlForDevice } from './simctl-execution.ts';
 import { SIMCTL_SHUTDOWN_STATE } from './simctl.ts';
 import { extractAppleToolErrorMeta } from './tool-diagnostics.ts';
-import { resolveAppleToolProvider, SIMCTL_REASONS } from './tool-provider.ts';
+import {
+  hasScopedAppleToolProvider,
+  resolveAppleToolProvider,
+  SIMCTL_REASONS,
+} from './tool-provider.ts';
 import { isCommandTimeoutError } from '@agent-device/host-kit/command';
 import {
   isLocalIdbEligibleSimulator,
   readIosSimulatorBackend,
 } from '../simulator-native/backend-config.ts';
 import { SIMULATOR_NATIVE_REASONS } from '../simulator-native/errors.ts';
+import type { SimulatorNativeController } from '../simulator-native/index.ts';
 import { resolveIosPhysicalDeviceControl } from './physical-device-control.ts';
 
 type SimulatorScreenshotFlowDeps = {
@@ -370,45 +375,67 @@ function emitSinglePanelCountStaleDiagnostic(device: DeviceInfo, display: string
 }
 
 /**
+ * The budgets an `auto` companion capture runs under. `simctl` is the intended path when the
+ * companion is slow, so a slow companion start or capture must leave most of the screenshot budget
+ * to it. An explicit `idb` selection keeps the companion's own default budgets.
+ */
+const AUTO_IDB_SCREENSHOT_CONNECT_TIMEOUT_MS = 2_500;
+const AUTO_IDB_SCREENSHOT_CAPTURE_TIMEOUT_MS = 5_000;
+
+/**
  * Captures one simulator screenshot through the bundled `idb_companion`, writing the PNG the
  * companion encoded to `outPath`. Under `auto`, every answer short of a written file is
  * `undefined`, never an error, so the `simctl` capture follows: a disabled or unavailable
- * companion, an empty image, or a failed call. An explicit `idb` selection surfaces the typed
- * failure instead (ADR 0042). A canceled request always throws.
+ * companion, an empty image, a failed call, or a capture family the circuit breaker marked
+ * degraded. An explicit `idb` selection surfaces the typed failure instead (ADR 0042). A simulator
+ * reached through a scoped (remote) tool provider never starts a local companion. A canceled
+ * request always throws, whatever the backend.
  */
 export async function captureSimulatorScreenshotWithIdb(
   device: DeviceInfo,
   outPath: string,
   options: { env: Readonly<EnvMap>; signal?: AbortSignal },
 ): Promise<{ screenScale?: number } | undefined> {
+  // A canceled request starts no capture at all: the `simctl` capture does not read the signal.
+  // This runs before the backend check, so `auto`, `idb`, and `xctest` all refuse it alike.
+  if (options.signal?.aborted) throw canceledCaptureError(options.signal);
   const backend = readIosSimulatorBackend(options.env);
   if (!isLocalIdbEligibleSimulator(device) || backend === 'xctest') return undefined;
-  // A canceled request starts no capture at all: the `simctl` capture does not read the signal.
-  if (options.signal?.aborted) throw canceledCaptureError(options.signal);
+  if (hasScopedAppleToolProvider()) return undefined;
+  const auto = backend === 'auto';
+  let controller: SimulatorNativeController | undefined;
   try {
     const [{ getSharedSimulatorNativeController }, { IDB_SCREENSHOT_FORMATS }] = await Promise.all([
       import('../simulator-native/index.ts'),
       import('../simulator-native/idb-proto.ts'),
     ]);
-    const client = await getSharedSimulatorNativeController(options.env).tryGetClient(device, {
+    controller = getSharedSimulatorNativeController(options.env);
+    if (controller.isOperationFamilyDegraded(device.id, 'screenshot')) return undefined;
+    const client = await controller.tryGetClient(device, {
       signal: options.signal,
+      ...(auto ? { timeoutMs: AUTO_IDB_SCREENSHOT_CONNECT_TIMEOUT_MS } : {}),
     });
     if (!client) return undefined;
     const response = await client.screenshot(
       { format: IDB_SCREENSHOT_FORMATS.PNG },
-      { signal: options.signal },
+      {
+        signal: options.signal,
+        ...(auto ? { timeoutMs: AUTO_IDB_SCREENSHOT_CAPTURE_TIMEOUT_MS } : {}),
+      },
     );
     const imageData = response.imageData;
     if (!imageData || imageData.length === 0) {
       if (backend === 'idb') throw emptyIdbScreenshotError(device);
       return undefined;
     }
+    controller.recordOperationSuccess(device.id, 'screenshot');
     await ensureHostDirectory(path.dirname(outPath));
     await writeHostBinaryFile(outPath, imageData);
     const screenScale = response.screenScale;
     return { screenScale: screenScale !== undefined && screenScale > 0 ? screenScale : undefined };
   } catch (error) {
     if (isRequestCanceledError(error) || options.signal?.aborted) throw error;
+    controller?.recordOperationFailure(device.id, 'screenshot', error);
     if (backend === 'idb') throw error;
     emitDiagnostic({
       level: 'debug',

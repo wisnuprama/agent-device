@@ -182,10 +182,23 @@ export class IdbSimulatorClient {
    * failure is `dispatched: 'unknown'`, because the companion may have delivered an early event.
    */
   async hidEvents(events: readonly IdbHidEvent[], options: IdbCallOptions = {}): Promise<void> {
+    await this.dispatchHidEvents(events, options, false);
+  }
+
+  /**
+   * Sends one HID sequence. `unsupportedOnInvalidArgument` marks the single-event `pinch` and
+   * `shake` calls: Homebrew `idb_companion` 1.1.8 rejects those fields with `INVALID_ARGUMENT`
+   * before it executes anything, so `auto` may fall back to XCTest with nothing sent.
+   */
+  private async dispatchHidEvents(
+    events: readonly IdbHidEvent[],
+    options: IdbCallOptions,
+    unsupportedOnInvalidArgument: boolean,
+  ): Promise<void> {
     let wrote = false;
     try {
       const stream = this.session.client.clientStream(IDB_METHODS.hid, {
-        timeoutMs: options.timeoutMs ?? DEFAULT_IDB_HID_TIMEOUT_MS,
+        timeoutMs: options.timeoutMs ?? hidStreamTimeoutMs(events),
         signal: options.signal,
       });
       for (const event of events) {
@@ -195,7 +208,15 @@ export class IdbSimulatorClient {
       stream.end();
       await stream.response;
     } catch (error) {
-      throw classifyNativeFailure(error, wrote ? 'unknown' : 'no', options.signal);
+      const classified = classifyNativeFailure(error, wrote ? 'unknown' : 'no', options.signal);
+      if (
+        unsupportedOnInvalidArgument &&
+        classified instanceof AppError &&
+        isInvalidArgumentFailure(classified)
+      ) {
+        throw unsupportedHidEventError(classified);
+      }
+      throw classified;
     }
   }
 
@@ -289,7 +310,7 @@ export class IdbSimulatorClient {
         ...(options.radius === undefined ? {} : { radius: options.radius }),
       },
     };
-    await this.hidEvents([pinch], options);
+    await this.dispatchHidEvents([pinch], options, true);
   }
 
   /** Presses one hardware button `count` times, with a hold and an inter-press gap. */
@@ -342,7 +363,7 @@ export class IdbSimulatorClient {
 
   /** Shakes the device. */
   async shake(options: IdbCallOptions = {}): Promise<void> {
-    await this.hidEvents([{ kind: 'shake', shake: {} }], options);
+    await this.dispatchHidEvents([{ kind: 'shake', shake: {} }], options, true);
   }
 
   /**
@@ -568,6 +589,44 @@ function requirePositiveCount(count: number, label: string): number {
     });
   }
   return count;
+}
+
+/**
+ * The budget one HID stream needs: every delay, swipe, and pinch duration it sends, plus a 10 s
+ * margin for the companion to execute them. A long press series therefore cannot time out while
+ * it is still doing the work the caller asked for. Never below the 15 s default.
+ */
+function hidStreamTimeoutMs(events: readonly IdbHidEvent[]): number {
+  let durationMs = 0;
+  for (const event of events) {
+    if (event.kind === 'delay') durationMs += event.delay.duration * 1000;
+    else if (event.kind === 'swipe') durationMs += (event.swipe.duration ?? 0) * 1000;
+    else if (event.kind === 'pinch') durationMs += (event.pinch.duration ?? 0) * 1000;
+  }
+  return Math.max(DEFAULT_IDB_HID_TIMEOUT_MS, Math.ceil(durationMs) + 10_000);
+}
+
+/** Whether a typed gRPC failure is the companion refusing the request's arguments. */
+function isInvalidArgumentFailure(error: AppError): boolean {
+  return (
+    error.details?.reason === SIMULATOR_NATIVE_REASONS.grpcError.reason &&
+    error.details?.grpcStatus === GRPC_STATUS.INVALID_ARGUMENT
+  );
+}
+
+/**
+ * Classifies a `pinch` or `shake` refusal as a capability gap. Homebrew `idb_companion` 1.1.8
+ * answers `INVALID_ARGUMENT` for those single-event fields before executing anything, so the
+ * operation provably reached nothing and `auto` may fall back to XCTest.
+ */
+function unsupportedHidEventError(failure: AppError): AppError {
+  return simulatorNativeError('UNSUPPORTED_OPERATION', failure.message, {
+    reason: SIMULATOR_NATIVE_REASONS.unsupportedOperation.reason,
+    dispatched: 'no',
+    details: failure.details,
+    cause: failure.cause ?? failure,
+    hint: 'Use the XCTest runner for pinch and shake on this companion build.',
+  });
 }
 
 function readReason(error: AppError): SimulatorNativeReason | undefined {

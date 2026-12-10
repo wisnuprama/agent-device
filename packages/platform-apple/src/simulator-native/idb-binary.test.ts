@@ -81,6 +81,40 @@ describe('non-darwin discovery', () => {
 });
 
 describe('darwin discovery priority', () => {
+  it('ignores a sibling companion when the executable is a plain node runtime', async () => {
+    const binary = await resolveIdbCompanionBinary(
+      { PATH: '/usr/bin' },
+      {
+        accessExecutable: only('/custom/idb_companion', HOME_BREW_COMPANION),
+        platform: () => 'darwin',
+        execPath: () => '/custom/node',
+        findProjectRoot: () => '/Users/wizz/project',
+      },
+    );
+
+    expect(binary).toEqual({ path: HOME_BREW_COMPANION, source: 'homebrew' });
+  });
+
+  it('checks a sibling companion when the runtime is Bun', async () => {
+    const globalScope = globalThis as { Bun?: unknown };
+    globalScope.Bun = {};
+    try {
+      const binary = await resolveIdbCompanionBinary(
+        { PATH: '/usr/bin' },
+        {
+          accessExecutable: only('/custom/idb_companion', HOME_BREW_COMPANION),
+          platform: () => 'darwin',
+          execPath: () => '/custom/node',
+          findProjectRoot: () => '/Users/wizz/project',
+        },
+      );
+
+      expect(binary).toEqual({ path: '/custom/idb_companion', source: 'executable-bundle' });
+    } finally {
+      delete globalScope.Bun;
+    }
+  });
+
   it('prefers a companion beside the running executable', async () => {
     const sibling = `${DARWIN_EXECUTABLE.slice(0, DARWIN_EXECUTABLE.lastIndexOf('/'))}/idb_companion`;
     const binary = await resolveIdbCompanionBinary(
@@ -180,6 +214,32 @@ describe('darwin discovery priority', () => {
     );
 
     expect(binary).toEqual({ path: LOCAL_COMPANION, source: 'homebrew' });
+  });
+
+  it('finds the notarization Helpers layout under vendor/idb and beside a Bun executable', async () => {
+    const projectHelpers = '/Users/wizz/project/vendor/idb/Helpers/idb_companion';
+    const fromProject = await resolveIdbCompanionBinary(
+      {},
+      {
+        accessExecutable: only(projectHelpers, HOME_BREW_COMPANION),
+        platform: () => 'darwin',
+        execPath: () => DARWIN_EXECUTABLE,
+        findProjectRoot: () => '/Users/wizz/project',
+      },
+    );
+    expect(fromProject).toEqual({ path: projectHelpers, source: 'project-bundle' });
+
+    const execHelpers = '/opt/bun/idb/Helpers/idb_companion';
+    const fromExec = await resolveIdbCompanionBinary(
+      {},
+      {
+        accessExecutable: only(execHelpers, projectHelpers),
+        platform: () => 'darwin',
+        execPath: () => '/opt/bun/agent-device',
+        findProjectRoot: () => '/Users/wizz/project',
+      },
+    );
+    expect(fromExec).toEqual({ path: execHelpers, source: 'executable-bundle' });
   });
 
   it('survives project discovery throwing from a Bun compiled executable', async () => {

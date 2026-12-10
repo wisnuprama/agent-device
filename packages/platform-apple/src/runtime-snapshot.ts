@@ -19,6 +19,8 @@ import {
   type SessionSurface,
 } from '@agent-device/contracts/session';
 import { isMacOs, type DeviceInfo } from '@agent-device/kernel/device';
+import type { EnvMap } from '@agent-device/kernel/source-value';
+import { isLocalIdbEligibleSimulator } from './simulator-native/backend-config.ts';
 import { hasSimulatorBridge } from './snapshot-observability.ts';
 import type { AppleSnapshotRoute } from './snapshot-route.ts';
 
@@ -66,11 +68,16 @@ export function bindAppleSnapshotRuntime(
     }
     if (!route) return await appSnapshot.captureSnapshot(input);
     const signal = captureSnapshotSignal(request.signal, input);
-    return await route.capture(
+    return await withSimulatorNativeObservation(
+      host.hostEnvironment?.env,
       request.device,
-      input,
-      signal,
-      async (fallbackInput) => await appSnapshot.captureSnapshot(fallbackInput),
+      async () =>
+        await route.capture(
+          request.device,
+          input,
+          signal,
+          async (fallbackInput) => await appSnapshot.captureSnapshot(fallbackInput),
+        ),
     );
   };
   return Object.freeze({
@@ -78,6 +85,26 @@ export function bindAppleSnapshotRuntime(
     captureSnapshotWithCustomActions: captureSnapshot,
     captureSnapshotWithoutActiveApp: captureSnapshot,
   });
+}
+
+/**
+ * Runs one routed snapshot of a local simulator as an observation for the native control lease, so
+ * a snapshot the host bridge answers satisfies the fresh observation a human handoff requires,
+ * exactly as one the interactor answers does. Only an existing shared controller records it: no
+ * controller or companion is ever created here.
+ */
+async function withSimulatorNativeObservation<T>(
+  env: Readonly<EnvMap> | undefined,
+  device: DeviceInfo,
+  capture: () => Promise<T>,
+): Promise<T> {
+  if (env === undefined || !isLocalIdbEligibleSimulator(device)) return await capture();
+  const { beginSimulatorNativeObservation, recordSimulatorNativeFreshObservation } =
+    await import('./simulator-native-facade.ts');
+  const startedGeneration = beginSimulatorNativeObservation(device, env);
+  const result = await capture();
+  recordSimulatorNativeFreshObservation(device, env, startedGeneration);
+  return result;
 }
 
 type SnapshotRuntimeOperation = Pick<

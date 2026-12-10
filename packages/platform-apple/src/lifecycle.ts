@@ -162,8 +162,8 @@ export function bindAppleApplicationLifecycleWithServices(
 type BoundAppleInteractor = ReturnType<typeof bindLocalApplicationLifecycleInteractor>;
 
 /**
- * Starts the bundled `idb_companion` for a local simulator while the open proceeds, so the first
- * native input finds it running. It never waits, never fails the open, and does nothing for a
+ * Starts the bundled `idb_companion` for a local simulator once the open launched the app, so the
+ * first native input finds it running. It never waits, never fails the open, and does nothing for a
  * host that names no environment (a forwarded provider runner).
  */
 function warmSimulatorNativeCompanionInBackground(
@@ -185,7 +185,6 @@ async function openAppleApplication(
 ): Promise<OpenApplicationOutcome> {
   const timing: MutableOpenTiming = {};
   const localIosSimulator = isIosSimulator(binding.device);
-  if (localIosSimulator) warmSimulatorNativeCompanionInBackground(host, binding.device);
   const runner = createRunnerPrewarm(host, binding, input, timing);
   const policy = resolveRunnerPrewarmPolicy(binding.device, input, host.runnerFreeObservation);
   if (policy.runnerDemand) timing.runnerDemand = policy.runnerDemand;
@@ -221,6 +220,9 @@ async function openAppleApplication(
     await prewarmAppleRunnerBeforeOpen(runner, shouldPrewarmRunner, input.prewarmRunnerBeforeOpen);
     const runnerTargetPredatesOpen = runner.wasAwaited();
     await dispatchAppleOpen(binding, input, launch, localIosSimulator, timing);
+    // Only after the launch: the simulator is booted now, so the warm cannot fail against a
+    // simulator that is still shut down and leave a failed-start cooldown behind.
+    if (localIosSimulator) warmSimulatorNativeCompanionInBackground(host, binding.device);
     await finishAppleRunnerPrewarm(runner, shouldPrewarmRunner, policy.awaitPrewarmAfterOpen);
     await notifyAppleRunnerRelaunch(
       host,

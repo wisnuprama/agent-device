@@ -15,8 +15,26 @@ import {
   captureSimulatorScreenshotWithFallback,
   captureSimulatorScreenshotWithIdb,
 } from '../core/screenshot.ts';
+import { createLocalAppleToolProvider, withAppleToolProvider } from '../core/tool-provider.ts';
+import { SIMULATOR_NATIVE_REASONS, simulatorNativeError } from './errors.ts';
+import type { IdbSimulatorClient } from './idb-client.ts';
 import { IDB_SCREENSHOT_FORMATS } from './idb-proto.ts';
-import { shutdownSharedSimulatorNativeController } from './index.ts';
+import {
+  beginSimulatorNativeObservation,
+  recordSimulatorNativeFreshObservation,
+  warmSimulatorNativeCompanion,
+} from '../simulator-native-facade.ts';
+import {
+  DEGRADATION_FAILURE_THRESHOLD,
+  SimulatorNativeController,
+  canWarmSharedSimulatorNativeController,
+  getSharedSimulatorNativeController,
+  peekSharedSimulatorNativeController,
+  registerSimulatorNativeRuntimeOwner,
+  releaseSimulatorNativeRuntimeOwner,
+  reopenSharedSimulatorNativePool,
+  shutdownSharedSimulatorNativeController,
+} from './index.ts';
 import { startMockIdbServer, type MockIdbServerHandle } from './mock-idb-server.fixtures.ts';
 
 bindTestCommandHost();
@@ -218,7 +236,10 @@ describe('captureSimulatorScreenshotWithIdb live companion', () => {
     const binDir = await mkdtempForTest('agent-device-idb-companion-bin-');
     directories.push(binDir);
     const binPath = path.join(binDir, 'idb_companion');
-    await writeFile(binPath, `#!/bin/sh\necho '{"grpc_port":${port}}'\nexec sleep 30\n`);
+    await writeFile(
+      binPath,
+      `#!/bin/sh\necho '{"grpc_port":${port},"grpc_bind_addresses":["127.0.0.1"]}'\nexec sleep 30\n`,
+    );
     await chmod(binPath, 0o755);
 
     const outDir = await mkdtempForTest('agent-device-idb-companion-shot-');
@@ -237,6 +258,134 @@ describe('captureSimulatorScreenshotWithIdb live companion', () => {
     expect(server.recordedScreenshots[0]).toMatchObject({
       format: IDB_SCREENSHOT_FORMATS.PNG,
     });
+  });
+
+  it('never starts a local companion for a simulator behind a scoped tool provider', async () => {
+    const server = await startMockIdbServer({ transport: 'tcp', screenshotPng: Buffer.from([1]) });
+    servers.push(server);
+    if (server.endpoint.kind !== 'tcp') throw new Error('Expected a TCP mock endpoint');
+    const binDir = await mkdtempForTest('agent-device-idb-companion-scoped-bin-');
+    directories.push(binDir);
+    const binPath = path.join(binDir, 'idb_companion');
+    await writeFile(
+      binPath,
+      `#!/bin/sh\necho '{"grpc_port":${server.endpoint.port},"grpc_bind_addresses":["127.0.0.1"]}'\nexec sleep 30\n`,
+    );
+    await chmod(binPath, 0o755);
+    const env: Readonly<EnvMap> = {
+      AGENT_DEVICE_IDB_COMPANION_BIN: binPath,
+      AGENT_DEVICE_IDB_TRANSPORT: 'tcp',
+    };
+
+    const result = await withAppleToolProvider(
+      createLocalAppleToolProvider(),
+      async () => await captureSimulatorScreenshotWithIdb(DEVICE, '/tmp/unused.png', { env }),
+    );
+
+    expect(result).toBeUndefined();
+    expect(server.recordedCalls).toHaveLength(0);
+  });
+});
+
+describe('captureSimulatorScreenshotWithIdb budgets and circuit breaker', () => {
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await shutdownSharedSimulatorNativeController();
+  });
+
+  const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
+
+  function fakeCompanion(
+    env: Readonly<EnvMap>,
+    screenshot: IdbSimulatorClient['screenshot'] = async () => ({
+      imageData: PNG,
+      screenScale: 2,
+    }),
+  ) {
+    const controller = getSharedSimulatorNativeController(env);
+    const screenshotSpy = vi.fn(screenshot);
+    const client = { screenshot: screenshotSpy } as unknown as IdbSimulatorClient;
+    const tryGetClient = vi.spyOn(controller, 'tryGetClient').mockResolvedValue(client);
+    return { controller, tryGetClient, screenshot: screenshotSpy };
+  }
+
+  async function outFile(): Promise<string> {
+    return path.join(await mkdtempForTest('agent-device-idb-budget-'), 'screen.png');
+  }
+
+  it('caps the companion start and capture under auto', async () => {
+    const env: Readonly<EnvMap> = { AGENT_DEVICE_IDB_TRANSPORT: 'tcp' };
+    const { tryGetClient, screenshot } = fakeCompanion(env);
+
+    await expect(
+      captureSimulatorScreenshotWithIdb(DEVICE, await outFile(), { env }),
+    ).resolves.toEqual({ screenScale: 2 });
+
+    expect(tryGetClient).toHaveBeenCalledWith(DEVICE, { signal: undefined, timeoutMs: 2_500 });
+    expect(screenshot).toHaveBeenCalledWith(
+      { format: IDB_SCREENSHOT_FORMATS.PNG },
+      { signal: undefined, timeoutMs: 5_000 },
+    );
+  });
+
+  it('keeps the default budgets under an explicit idb selection', async () => {
+    const env: Readonly<EnvMap> = {
+      AGENT_DEVICE_IOS_SIMULATOR_BACKEND: 'idb',
+      AGENT_DEVICE_IDB_TRANSPORT: 'tcp',
+    };
+    const { tryGetClient, screenshot } = fakeCompanion(env);
+
+    await captureSimulatorScreenshotWithIdb(DEVICE, await outFile(), { env });
+
+    expect(tryGetClient).toHaveBeenCalledWith(DEVICE, { signal: undefined });
+    expect(screenshot).toHaveBeenCalledWith(
+      { format: IDB_SCREENSHOT_FORMATS.PNG },
+      { signal: undefined },
+    );
+  });
+
+  const grpcFailure = () =>
+    simulatorNativeError('COMMAND_FAILED', 'screenshot exploded', {
+      reason: SIMULATOR_NATIVE_REASONS.grpcError.reason,
+      dispatched: 'unknown',
+    });
+
+  it('skips the companion under auto once the capture family is degraded', async () => {
+    const env: Readonly<EnvMap> = { AGENT_DEVICE_IDB_TRANSPORT: 'tcp' };
+    const { controller, tryGetClient, screenshot } = fakeCompanion(env, async () => {
+      throw grpcFailure();
+    });
+
+    for (let attempt = 0; attempt < DEGRADATION_FAILURE_THRESHOLD; attempt += 1) {
+      await expect(
+        captureSimulatorScreenshotWithIdb(DEVICE, '/tmp/unused.png', { env }),
+      ).resolves.toBeUndefined();
+    }
+    expect(controller.isOperationFamilyDegraded(DEVICE.id, 'screenshot')).toBe(true);
+    expect(screenshot).toHaveBeenCalledTimes(DEGRADATION_FAILURE_THRESHOLD);
+
+    await expect(
+      captureSimulatorScreenshotWithIdb(DEVICE, '/tmp/unused.png', { env }),
+    ).resolves.toBeUndefined();
+
+    expect(tryGetClient).toHaveBeenCalledTimes(DEGRADATION_FAILURE_THRESHOLD);
+  });
+
+  it('keeps surfacing companion failures under an explicit idb selection', async () => {
+    const env: Readonly<EnvMap> = {
+      AGENT_DEVICE_IOS_SIMULATOR_BACKEND: 'idb',
+      AGENT_DEVICE_IDB_TRANSPORT: 'tcp',
+    };
+    const { screenshot } = fakeCompanion(env, async () => {
+      throw grpcFailure();
+    });
+
+    for (let attempt = 0; attempt <= DEGRADATION_FAILURE_THRESHOLD; attempt += 1) {
+      await expect(
+        captureSimulatorScreenshotWithIdb(DEVICE, '/tmp/unused.png', { env }),
+      ).rejects.toMatchObject({ details: { reason: 'idb_grpc_error' } });
+    }
+    expect(screenshot).toHaveBeenCalledTimes(DEGRADATION_FAILURE_THRESHOLD + 1);
   });
 });
 
@@ -280,18 +429,81 @@ describe('captureSimulatorScreenshotWithIdb backend selection and cancellation',
     ).resolves.toBeUndefined();
   });
 
-  it('throws a canceled error for a request that is already canceled', async () => {
-    const abort = new AbortController();
-    abort.abort();
+  it.each([
+    ['auto', {}],
+    ['idb', { AGENT_DEVICE_IOS_SIMULATOR_BACKEND: 'idb' }],
+    ['xctest', { AGENT_DEVICE_IOS_SIMULATOR_BACKEND: 'xctest' }],
+  ])(
+    'throws a canceled error for a request that is already canceled under %s',
+    async (_label, env: Readonly<EnvMap>) => {
+      const abort = new AbortController();
+      abort.abort();
 
-    const error = await captureSimulatorScreenshotWithIdb(DEVICE, '/tmp/unused.png', {
-      env: {},
-      signal: abort.signal,
-    }).then(
-      () => undefined,
-      (error: unknown) => error,
+      const error = await captureSimulatorScreenshotWithIdb(DEVICE, '/tmp/unused.png', {
+        env,
+        signal: abort.signal,
+      }).then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+
+      expect(isRequestCanceledError(error)).toBe(true);
+    },
+  );
+});
+
+describe('shared simulator-native controller state', () => {
+  const env: Readonly<EnvMap> = { AGENT_DEVICE_IDB_TRANSPORT: 'tcp' };
+
+  afterEach(async () => {
+    reopenSharedSimulatorNativePool();
+    await shutdownSharedSimulatorNativeController();
+  });
+
+  it('lets the xctest escape hatch ignore an invalid idb transport', () => {
+    const badTransport = { AGENT_DEVICE_IDB_TRANSPORT: 'carrier-pigeon' };
+    const xctest = { ...badTransport, AGENT_DEVICE_IOS_SIMULATOR_BACKEND: 'xctest' };
+
+    expect(new SimulatorNativeController({ env: xctest }).isEligible(DEVICE)).toBe(false);
+    expect(getSharedSimulatorNativeController(xctest).backend).toBe('xctest');
+    expect(() => new SimulatorNativeController({ env: badTransport })).toThrow(
+      /AGENT_DEVICE_IDB_TRANSPORT/,
     );
+  });
 
-    expect(isRequestCanceledError(error)).toBe(true);
+  it('refuses a late warm after the last owner released the pool, until it opens again', async () => {
+    const owner = registerSimulatorNativeRuntimeOwner();
+    getSharedSimulatorNativeController(env);
+    await releaseSimulatorNativeRuntimeOwner(owner);
+
+    expect(canWarmSharedSimulatorNativeController()).toBe(false);
+    await expect(warmSimulatorNativeCompanion(DEVICE, env)).resolves.toBe(false);
+    expect(peekSharedSimulatorNativeController(env)).toBeUndefined();
+
+    const next = registerSimulatorNativeRuntimeOwner();
+    expect(canWarmSharedSimulatorNativeController()).toBe(true);
+    await releaseSimulatorNativeRuntimeOwner(next);
+    expect(canWarmSharedSimulatorNativeController()).toBe(false);
+    getSharedSimulatorNativeController(env);
+    expect(canWarmSharedSimulatorNativeController()).toBe(true);
+  });
+
+  it('records an observation taken outside the interactor without creating a controller', () => {
+    const none = beginSimulatorNativeObservation(DEVICE, env);
+    recordSimulatorNativeFreshObservation(DEVICE, env, none);
+    expect(none).toBeUndefined();
+    expect(peekSharedSimulatorNativeController(env)).toBeUndefined();
+
+    const { arbitrator } = getSharedSimulatorNativeController(env);
+    arbitrator.requestHumanControl(DEVICE.id);
+    const early = beginSimulatorNativeObservation(DEVICE, env);
+    arbitrator.releaseHumanControl(DEVICE.id);
+    recordSimulatorNativeFreshObservation(DEVICE, env, early);
+    // An observation that began before the latest handoff does not count.
+    expect(arbitrator.getLease(DEVICE.id).requiresFreshObservation).toBe(true);
+
+    const fresh = beginSimulatorNativeObservation(DEVICE, env);
+    recordSimulatorNativeFreshObservation(DEVICE, env, fresh);
+    expect(arbitrator.getLease(DEVICE.id).requiresFreshObservation).toBe(false);
   });
 });

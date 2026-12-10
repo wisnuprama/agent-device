@@ -39,8 +39,9 @@ Daemon + Sessions + Selectors + Refs + ADR 0011 Pre-Dispatch Guards
    - `tcp`: spawns `idb_companion --grpc-bind-address 127.0.0.1 --grpc-port 0`, parses `{"grpc_port": N}` from stdout, and connects via `http2.connect('http://127.0.0.1:' + port)`. Works identically in Bun and Node.js.
    - `uds`: spawns `idb_companion --grpc-domain-sock <socketPath>`, waits for stdout readiness JSON (`grpc_path`) or socket connectability, and connects via `http2.connect('http://localhost', { createConnection: () => net.createConnection({ path: socketPath }) })`.
    - `auto` (default): picks `tcp` when running under Bun (`globalThis.Bun !== undefined`) and `uds` under Node.js.
+   - `tcp` must prove a loopback bind. The companion's startup ready line carries `grpc_bind_addresses` when the client passes `--grpc-bind-address`. The client accepts only `127.0.0.1` or `::1`. A companion that predates the option does not report the field, so the client treats that endpoint as unverified and never uses it. Legacy Homebrew v1.1.8 binds `::` (all interfaces) and is therefore rejected before any request. Under `auto`, a rejected endpoint falls back to the XCTest path; an explicit `idb` selection raises a typed error instead.
 3. **Bun `$bunfs`-safe binary discovery (`idb-binary.ts`):**
-   - Order: `AGENT_DEVICE_IDB_COMPANION_BIN` -> executable-adjacent Tauri/Bun bundle paths (`<execDir>/idb_companion`, `<execDir>/idb/bin/idb_companion`, `<execDir>/../Helpers/idb_companion`, `<execDir>/../Resources/idb/bin/idb_companion`, `<execDir>/../Resources/idb_companion`) -> `findProjectRoot()` (guarded with `try/catch` for `$bunfs`) -> `/opt/homebrew/bin/idb_companion`, `/usr/local/bin/idb_companion` -> `PATH`.
+   - Order: `AGENT_DEVICE_IDB_COMPANION_BIN` -> executable-adjacent Tauri/Bun bundle paths (`<execDir>/idb_companion`, `<execDir>/idb/Helpers/idb_companion`, `<execDir>/idb/bin/idb_companion`, `<execDir>/../Helpers/idb_companion`, `<execDir>/../Resources/idb/bin/idb_companion`, `<execDir>/../Resources/idb_companion`) -> `findProjectRoot()` (`vendor/idb/Helpers/idb_companion`, `vendor/idb/bin/idb_companion`, `apple/idb/Helpers/idb_companion`, `apple/idb/bin/idb_companion`, guarded with `try/catch` for `$bunfs`) -> `/opt/homebrew/bin/idb_companion`, `/usr/local/bin/idb_companion` -> `PATH`.
 
 ## 3. `idb_companion` Process Lifecycle
 
@@ -81,7 +82,8 @@ Pinned to Meta `facebook/idb` (`main`, 2026):
 | Action | Native `idb_companion` Path | Fallback to `simctl` / XCTest |
 | --- | --- | --- |
 | `screenshot` | `/idb.CompanionService/screenshot` (PNG written to `outPath`) when `screenMask === undefined` | `screenMask: 'black'`, unavailable companion, or any companion capture error -> `simctl io screenshot` -> XCTest runner |
-| `tap` / `focus` | `HIDPress(touch, DOWN)` + `HIDDelay(0.05)` + `HIDPress(touch, UP)` | Only when `dispatched === 'no'` (unavailable / pre-write failure) |
+| `tap` | `HIDPress(touch, DOWN)` + `HIDDelay(0.05)` + `HIDPress(touch, UP)` on a non-foldable simulator | Only when `dispatched === 'no'` (unavailable / pre-write failure). A foldable simulator stays on XCTest for pointer routing. |
+| `focus` | Stays on the XCTest runner | N/A. The companion tap cannot produce the runner's focused-text-input witness, so `tap` then `type` would lose parity. |
 | `pressPoint` (doubleTap / series / holdMs) | Single HID stream with exact hold and 50 ms series gap (or `intervalMs`) | Only when `dispatched === 'no'` |
 | `longPress` | `HIDPress(touch, DOWN)` + `HIDDelay(durationMs/1000)` + `HIDPress(touch, UP)` | Only when `dispatched === 'no'` |
 | `performGesture` (single-pointer) | `HIDSwipe` (linear) or timed `HIDPress` sequence | Only when `dispatched === 'no'` |
@@ -89,9 +91,14 @@ Pinned to Meta `facebook/idb` (`main`, 2026):
 | `home` / `appSwitcher` | `HIDButton(HOME)` (1x or 2x with 150 ms gap) | Only when `dispatched === 'no'` |
 | `lockScreen` / `unlockScreen` | `/idb.CompanionService/lock_screen` (`LOCK` / `UNLOCK`) | Only when `dispatched === 'no'` |
 | `shake` | `HIDShake` | Only when `dispatched === 'no'` |
-| `setOrientation` | `/idb.CompanionService/set_orientation` (`confirm: true`) | Foldable simulator keeps fold-helper; errors with `dispatched === 'no'` fall back |
+| `setOrientation` | `/idb.CompanionService/set_orientation` (`confirm: true`); accepts `APPLIED`, `UNOBSERVABLE`, and `UNSPECIFIED` as a non-refusal answer | Foldable simulator keeps fold-helper; errors with `dispatched === 'no'` fall back |
+| `record` | Stays on `simctl io <udid> recordVideo` in PR #1 | N/A. The native `recording.ts` controller stays ready on the facade; the durable identity seam is defined in [SHOPEENATOR_INTEGRATION.md](./SHOPEENATOR_INTEGRATION.md#2d-native-recording-needs-a-durable-identity-seam). |
 | `type` / `fill`, alerts, `tapElementSelector`, `findText`, `scroll` | Stays on XCTest runner (preserves `TextEntryFocusNotConfirmed`, `textEntryRoute`, live keyboard occlusion, and semantic field clearing; `IdbSimulatorClient.typeText` remains available for direct callers) | N/A |
 | Physical iOS, tvOS, visionOS, watchOS, macOS | Bypassed (`isLocalIdbEligibleSimulator === false`) | Existing paths untouched |
+
+**Foldable pointer routing (Wave 7):** On a foldable simulator, every coordinate pointer mutation stays on the XCTest path. This covers `tap`, `doubleTap`, `pressPoint`, `longPress`, and `performGesture`, including pinch. `setOrientation` also stays on the fold helper. The companion `hinge` event is not used for pointer input.
+
+**Steady-state degradation (Wave 7):** Under `auto`, each operation family (`hid`, `screenshot`, `orientation`) counts its own consecutive companion failures per simulator. Three consecutive gRPC errors, timeouts, or protocol breaks in one family trip a breaker for that family on that simulator. Later calls of that family then route to XCTest or `simctl` for the rest of the controller lifetime, or until the companion pool restarts. A success resets the count. The breaker decides the route before dispatch. It is not a post-failure fallback, so the `dispatched === 'no'` rule still holds and an ambiguous `dispatched: 'unknown'` never falls through.
 
 **Critical invariant (ADR 0005 & ADR 0011):**
 - Never fall back to XCTest after a mutation error with `dispatched: 'unknown'` or `dispatched: 'yes'`.
@@ -104,6 +111,8 @@ Pinned to Meta `facebook/idb` (`main`, 2026):
 - `releaseHumanControl(udid)`: transitions back to `agent`, keeping `requiresFreshObservation = true`.
 - `recordFreshObservation(udid)`: increments `observationEpoch` and clears `requiresFreshObservation` when in `agent` state.
 - Every agent mutation runs inside `arbitrator.runAgentMutation(udid, ...)` which rejects with typed `DEVICE_IN_USE` (`reason: 'human_has_control'`, `dispatched: 'no'`) or `COMMAND_FAILED` (`reason: 'human_handoff_observation_required'`, `dispatched: 'no'`).
+- The interactor records a fresh observation for `snapshot` and `screenshot`. The routed snapshot path (`runtime-snapshot.ts`) records one through `beginSimulatorNativeObservation` / `recordSimulatorNativeFreshObservation` on the facade, so a bridge-answered snapshot clears the handoff requirement. An observation that began before the latest human request or release does not count (`handoffGeneration`). The direct screenshot fast path and the first delivered stream frame must feed the same epoch; that part is deferred with the lease unification.
+- **Deferred:** the daemon HTTP hold route (`/admin/human-control/holds`, `human_control_active`, `ttlMs` 1 s to 24 h) is still a second, independent source of truth. The unification plan is in [SHOPEENATOR_INTEGRATION.md](./SHOPEENATOR_INTEGRATION.md#2a-unify-the-human-control-lease-with-the-daemon-leaseregistry).
 
 ## 7. Layering and Repo Guard Compliance
 
@@ -113,3 +122,18 @@ Pinned to Meta `facebook/idb` (`main`, 2026):
 - All error reasons declared in `as const satisfies ReasonTable<...>` (obeys `untyped-reason-ratchet`).
 - Exported facade at `packages/platform-apple/src/simulator-native-facade.ts` wired into `packages/platform-apple/package.json` under `./simulator-native`.
 - Stage new files with `git add` before trusting `pnpm check:layering` (`AGENTS.md` requirement).
+
+## 8. Wave 7 Decisions and Packaging Contract
+
+Wave 7 keeps the Wave 5 behavior and adds these rules. The full integration guide is [SHOPEENATOR_INTEGRATION.md](./SHOPEENATOR_INTEGRATION.md).
+
+| Area | Wave 7 rule |
+| --- | --- |
+| TCP transport | The companion must prove a loopback bind (`grpc_bind_addresses` = `127.0.0.1` or `::1`). Under `auto`, an unverified endpoint falls back to XCTest; an explicit `idb` fails typed. |
+| Degradation | Under `auto`, three consecutive companion failures of one operation family (`hid`, `screenshot`, `orientation`) on one simulator trip a breaker for that family. Later calls route that family to XCTest or `simctl` until the pool restarts. A success resets the count. |
+| Recording | `startAppleRecording` keeps the `simctl` host recorder (`simctl io <udid> recordVideo`) in PR #1. The runtime requires `markers` (`ownedProcesses` + crash recovery), and a shared companion PID would make recovery kill the pool. The native `recording.ts` controller stays on the facade. |
+| Focus | `focus` stays on the XCTest runner. The companion tap cannot produce the text-entry witness, so `tap` then `type` keeps the same behavior on both backends. |
+| Foldables | Pointer routing on a foldable simulator stays on XCTest. The fold helper owns orientation and the hinge. |
+| Orientation | `setOrientation` accepts `APPLIED`, `UNOBSERVABLE`, and `UNSPECIFIED` (`IDB_POSTURE_CONFIRMATIONS`). Only a refusal or a transport failure raises an error. |
+| Bundle layout | Native code lives in `Contents/Helpers/idb_companion` and `Contents/Frameworks/*.framework`. Never put a Mach-O file under `Contents/Resources`. The helper needs `com.apple.security.cs.disable-library-validation`. |
+| Process ownership | Companion PIDs are not yet in `OwnedProcessRecordStore`, and a startup reaper is not yet wired. A machine-wide registry for multi-daemon use is deferred. |

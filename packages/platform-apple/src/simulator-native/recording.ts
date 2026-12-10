@@ -21,6 +21,9 @@ const DEFAULT_STOP_TIMEOUT_MS = 10_000;
  */
 const STARTUP_CHECK_WINDOW_MS = 150;
 
+/** The fps a recording asks for when the caller names no encode option, so `applied` arrives. */
+const DEFAULT_RECORDING_FPS = 30;
+
 /** The capture shape of one native `.mp4` recording. */
 export type IdbRecordingOptions = Readonly<{
   fps?: number;
@@ -129,7 +132,9 @@ export async function startIdbScreenRecording(
         kind: 'start',
         start: {
           filePath: outputPath,
-          fps: options.fps,
+          // A modern companion answers `applied` only when the start carries an encode option.
+          // Without one the fallback window below waits passively, so name the documented default.
+          fps: hasRecordingEncodeOption(options) ? options.fps : DEFAULT_RECORDING_FPS,
           scaleFactor: options.scaleFactor,
           avgBitrate: options.avgBitrate,
           keyFrameRate: options.keyFrameRate,
@@ -190,6 +195,16 @@ export async function startIdbScreenRecording(
       return audio;
     },
   });
+}
+
+/** Whether the caller named any encode option; if not, the start names the default fps. */
+function hasRecordingEncodeOption(options: IdbRecordingOptions): boolean {
+  return (
+    options.fps !== undefined ||
+    options.scaleFactor !== undefined ||
+    options.avgBitrate !== undefined ||
+    options.keyFrameRate !== undefined
+  );
 }
 
 function recordingEndedBeforeStartError(udid: string, outputPath: string): Error {

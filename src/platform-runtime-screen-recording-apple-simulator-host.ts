@@ -1,5 +1,5 @@
 import { execFailureDetails } from '@agent-device/host-kit/command';
-import { AppError, errorMessage, type ReasonTable } from '@agent-device/kernel/errors';
+import { AppError, type ReasonTable } from '@agent-device/kernel/errors';
 import type { ScreenRecordingBackgroundProcess } from '@agent-device/contracts/screen-recording-runtime-host';
 import type { DeviceInfo } from '@agent-device/kernel/device';
 import type { EnvMap } from '@agent-device/kernel/source-value';
@@ -10,31 +10,21 @@ import {
 
 const READY_TIMEOUT_MS = 15_000;
 
+/**
+ * Starts one `simctl recordVideo` recording of `device`. The host recorder publishes the durable
+ * process identity (`markers`) the recording runtime needs to stop and recover the recorder, so
+ * every simulator recording goes through it. `env` is accepted for callers that pass the host
+ * environment; no native recorder reads it yet.
+ */
 export async function startAppleSimulatorRecording(
   device: DeviceInfo,
   outputPath: string,
   signal?: AbortSignal,
-  env?: Readonly<EnvMap>,
+  _env?: Readonly<EnvMap>,
 ): Promise<ScreenRecordingBackgroundProcess> {
   const { resolveAppleSimulatorScreenRecordingTransport } =
     await import('./platform-runtime-screen-recording-apple-transport.ts');
   const transport = resolveAppleSimulatorScreenRecordingTransport();
-  if (transport.mode === 'local' && env !== undefined) {
-    const { tryStartSimulatorNativeRecording } =
-      await import('@agent-device/platform-apple/simulator-native');
-    const nativeRecording = await tryStartSimulatorNativeRecording(device, outputPath, env, signal);
-    if (nativeRecording !== undefined) {
-      return Object.freeze({
-        wait: nativeRecording.finished.then(
-          () => ({ stdout: '', stderr: '', exitCode: 0 }),
-          (error: unknown) => ({ stdout: '', stderr: errorMessage(error), exitCode: 1 }),
-        ),
-        terminate: async () => {
-          await nativeRecording.stop();
-        },
-      });
-    }
-  }
   return await startAppleHostRecorder(
     {
       label: 'simctl recordVideo',

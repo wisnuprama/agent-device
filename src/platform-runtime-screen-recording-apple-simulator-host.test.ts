@@ -36,6 +36,19 @@ vi.mock('@agent-device/host-kit/process', async (importOriginal) => ({
   waitForProcessExit: async (pid: number) => !(processes.alive.get(pid) ?? false),
 }));
 
+// A native recorder that would start: the simulator host must still never hand it a recording.
+const nativeRecording = vi.hoisted(() => ({
+  start: vi.fn(async () => ({
+    finished: Promise.resolve(),
+    stop: async () => {},
+  })),
+}));
+
+vi.mock('@agent-device/platform-apple/simulator-native', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@agent-device/platform-apple/simulator-native')>()),
+  tryStartSimulatorNativeRecording: nativeRecording.start,
+}));
+
 const simulator = {
   platform: 'apple' as const,
   appleOs: 'ios' as const,
@@ -297,6 +310,31 @@ test('publishes the post-exec simulator identity after readiness', async () => {
   );
 
   expect(process.markers?.[0]).toMatchObject({ pid: 47, command: postExecCommand });
+  await expect(process.terminate()).resolves.toBeUndefined();
+});
+
+test('a local recording with a host environment keeps the durable simctl process identity', async () => {
+  const root = mkdtempForTestSync('agent-device-recording-local-env-');
+  const outputPath = path.join(root, 'capture.mp4');
+  const command = `xcrun simctl io ${simulator.id} recordVideo ${outputPath}`;
+  const running = background(48, command);
+  setTimeout(() => {
+    fs.writeFileSync(outputPath, 'recording');
+  }, 25);
+
+  // The host environment travels with a local recording; it must never route the recording to a
+  // recorder that publishes no process identity, which `record start` cannot stop or recover.
+  const process = await withAppleSimulatorScreenRecordingTransport(
+    { available: true, mode: 'local', start: () => running.process },
+    async () =>
+      await startAppleSimulatorRecording(simulator, outputPath, undefined, {
+        AGENT_DEVICE_IOS_SIMULATOR_BACKEND: 'auto',
+      }),
+  );
+
+  expect(nativeRecording.start).not.toHaveBeenCalled();
+  expect(process.markers?.length).toBeGreaterThan(0);
+  expect(process.markers?.[0]).toMatchObject({ pid: 48, command });
   await expect(process.terminate()).resolves.toBeUndefined();
 });
 

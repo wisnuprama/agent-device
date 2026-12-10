@@ -10,19 +10,23 @@ import type { DeviceInfo } from '@agent-device/kernel/device';
 import { createRequestCanceledError, isRequestCanceledError } from '@agent-device/kernel/errors';
 import type { EnvMap } from '@agent-device/kernel/source-value';
 
+import { isAppleFoldableSimulator } from '../foldable/orientation.ts';
 import {
   IdbCompanionManager,
   type IdbCompanionExit,
   type IdbCompanionProcessHandle,
 } from './companion-manager.ts';
+import { SIMULATOR_NATIVE_REASONS, simulatorNativeError } from './errors.ts';
+import type { IdbSimulatorClient } from './idb-client.ts';
 import {
   IDB_HID_BUTTON_TYPES,
   IDB_HID_DIRECTIONS,
   IDB_HID_ORIENTATIONS,
   IDB_LOCK_SCREEN_ACTIONS,
   IDB_METHODS,
+  IDB_POSTURE_CONFIRMATIONS,
 } from './idb-proto.ts';
-import { SimulatorNativeController } from './index.ts';
+import { DEGRADATION_FAILURE_THRESHOLD, SimulatorNativeController } from './index.ts';
 import { iosSimulatorNativeInteractor } from './interactor.ts';
 import {
   expectAppErrorRejection,
@@ -95,7 +99,7 @@ function createFakeCompanion(server: MockIdbServerHandle): FakeCompanion {
   emit(
     JSON.stringify(
       server.endpoint.kind === 'tcp'
-        ? { grpc_port: server.endpoint.port }
+        ? { grpc_port: server.endpoint.port, grpc_bind_addresses: ['127.0.0.1'] }
         : { grpc_path: server.endpoint.socketPath },
     ),
   );
@@ -252,13 +256,13 @@ describe('eligible local iOS simulator routes mutations through idb_companion', 
     });
   });
 
-  it('routes focus through the companion', async () => {
+  it('routes focus to base under the lease so the runner books its text-entry tap', async () => {
     const { interactor, base, server } = await createHarness();
 
     await interactor.focus(10, 20);
 
-    expect(base.focus).not.toHaveBeenCalled();
-    expect(server.recordedHidEvents).toHaveLength(3);
+    expect(base.focus).toHaveBeenCalledWith(10, 20);
+    expect(server.recordedCalls).toHaveLength(0);
   });
 
   it('routes a single pressPoint tap through the companion', async () => {
@@ -474,7 +478,7 @@ describe('operations the companion cannot serve stay on base', () => {
 
     await interactor.type('hello');
 
-    expect(base.type).toHaveBeenCalledWith('hello', undefined);
+    expect(base.type).toHaveBeenCalledWith('hello');
     expect(server.recordedCalls).toHaveLength(0);
   });
 
@@ -493,7 +497,7 @@ describe('operations the companion cannot serve stay on base', () => {
 
     await interactor.type('héllo');
 
-    expect(base.type).toHaveBeenCalledWith('héllo', undefined);
+    expect(base.type).toHaveBeenCalledWith('héllo');
     expect(server.recordedCalls).toHaveLength(0);
   });
 
@@ -513,7 +517,7 @@ describe('operations the companion cannot serve stay on base', () => {
 
     await interactor.type('hello');
 
-    expect(base.type).toHaveBeenCalledWith('hello', undefined);
+    expect(base.type).toHaveBeenCalledWith('hello');
     expect(server.recordedHidEvents).toHaveLength(0);
   });
 
@@ -714,6 +718,8 @@ describe('control arbitration integration', () => {
 
     const mutations = [
       async () => await interactor.type('hello'),
+      async () => await interactor.focus(1, 2),
+      async () => await interactor.keyboardDismiss!(),
       async () => await interactor.open('com.example.app'),
       async () => await interactor.close('com.example.app'),
       async () => await interactor.writeClipboard!('secret'),
@@ -728,6 +734,8 @@ describe('control arbitration integration', () => {
     }
 
     expect(base.type).not.toHaveBeenCalled();
+    expect(base.focus).not.toHaveBeenCalled();
+    expect(base.keyboardDismiss).not.toHaveBeenCalled();
     expect(base.open).not.toHaveBeenCalled();
     expect(base.close).not.toHaveBeenCalled();
     expect(base.writeClipboard).not.toHaveBeenCalled();
@@ -821,6 +829,164 @@ describe('control arbitration integration', () => {
     expect(base.screenshot).toHaveBeenCalledTimes(1);
     expect(base.tap).not.toHaveBeenCalled();
     expect(server.recordedHidEvents.length).toBeGreaterThan(0);
+  });
+});
+
+describe('setOrientation confirmations', () => {
+  // The client is a stub, so the controller starts no companion and needs no shutdown.
+  function orientationHarness(confirmation: number) {
+    const controller = new SimulatorNativeController({ env: {} });
+    const setOrientation = vi.fn(async () => ({ confirmation }));
+    const client = { setOrientation } as unknown as IdbSimulatorClient;
+    vi.spyOn(controller, 'tryGetClient').mockResolvedValue(client);
+    const base = createBaseInteractor();
+    const interactor = iosSimulatorNativeInteractor(base, DEVICE, {}, {}, { controller });
+    return { base, interactor, setOrientation };
+  }
+
+  it.each([
+    ['APPLIED', IDB_POSTURE_CONFIRMATIONS.APPLIED],
+    ['UNOBSERVABLE', IDB_POSTURE_CONFIRMATIONS.UNOBSERVABLE],
+    ['UNSPECIFIED', IDB_POSTURE_CONFIRMATIONS.UNSPECIFIED],
+  ])('accepts a %s confirmation as applied', async (_label, confirmation) => {
+    const { base, interactor, setOrientation } = orientationHarness(confirmation);
+
+    await expect(interactor.setOrientation('landscape-right')).resolves.toEqual({
+      orientation: 'landscape-right',
+    });
+
+    expect(setOrientation).toHaveBeenCalledTimes(1);
+    expect(base.setOrientation).not.toHaveBeenCalled();
+  });
+
+  it('refuses an unknown confirmation without a second dispatch', async () => {
+    const { base, interactor } = orientationHarness(7);
+
+    const error = await expectAppErrorRejection(interactor.setOrientation('portrait'));
+
+    expect(error.details).toMatchObject({ reason: 'idb_grpc_error', dispatched: 'unknown' });
+    expect(base.setOrientation).not.toHaveBeenCalled();
+  });
+});
+
+describe('foldable simulators keep pointer and hardware input on base', () => {
+  afterEach(() => {
+    vi.mocked(isAppleFoldableSimulator).mockResolvedValue(false);
+  });
+
+  it('routes tap, longPress, doubleTap, pressPoint, lock and shake to base', async () => {
+    vi.mocked(isAppleFoldableSimulator).mockResolvedValue(true);
+    const { interactor, base, server } = await createHarness();
+
+    await interactor.tap(1, 2);
+    await interactor.longPress(3, 4, 500);
+    await interactor.doubleTap!(5, 6);
+    await interactor.pressPoint!({ x: 7, y: 8 }, pressOptions());
+    await interactor.lockScreen!();
+    await interactor.unlockScreen!();
+    await interactor.shake!();
+
+    expect(base.tap).toHaveBeenCalledWith(1, 2);
+    expect(base.longPress).toHaveBeenCalledWith(3, 4, 500);
+    expect(base.doubleTap).toHaveBeenCalledWith(5, 6);
+    expect(base.pressPoint).toHaveBeenCalledWith({ x: 7, y: 8 }, pressOptions());
+    expect(base.lockScreen).toHaveBeenCalledTimes(1);
+    expect(base.unlockScreen).toHaveBeenCalledTimes(1);
+    expect(base.shake).toHaveBeenCalledTimes(1);
+    expect(server.recordedCalls).toHaveLength(0);
+  });
+});
+
+describe('pressPoint keeps runner timing and jitter on base', () => {
+  it.each([
+    ['jitter', pressOptions({ jitterPx: 3 })],
+    ['a zero-interval series', pressOptions({ count: 3, intervalMs: 0 })],
+    ['a fast series', pressOptions({ count: 2, intervalMs: 49 })],
+  ])('routes %s to base', async (_label, options) => {
+    const { interactor, base, server } = await createHarness();
+
+    await interactor.pressPoint!({ x: 9, y: 10 }, options);
+
+    expect(base.pressPoint).toHaveBeenCalledWith({ x: 9, y: 10 }, options);
+    expect(server.recordedCalls).toHaveLength(0);
+  });
+});
+
+describe('steady-state degradation circuit breaker', () => {
+  const failingHid: MockIdbServerOptions = {
+    failMethod: IDB_METHODS.hid,
+    failStatus: 13,
+    failMessage: 'hid exploded',
+    failAfterMessages: 0,
+  };
+
+  it('routes later HID calls to base after three companion failures under auto', async () => {
+    const { interactor, controller, base, server } = await createHarness({
+      serverOptions: failingHid,
+    });
+
+    for (let attempt = 0; attempt < DEGRADATION_FAILURE_THRESHOLD; attempt += 1) {
+      const error = await expectAppErrorRejection(interactor.tap(1, 2));
+      expect(error.details).toMatchObject({ reason: 'idb_grpc_error' });
+    }
+    // The failing calls themselves never replayed on base.
+    expect(base.tap).not.toHaveBeenCalled();
+    expect(controller.isOperationFamilyDegraded(DEVICE.id, 'hid')).toBe(true);
+    expect(controller.isOperationFamilyDegraded(DEVICE.id, 'orientation')).toBe(false);
+    const callsBeforeDegradedTap = server.recordedCalls.length;
+
+    await interactor.tap(3, 4);
+
+    expect(base.tap).toHaveBeenCalledWith(3, 4);
+    expect(server.recordedCalls).toHaveLength(callsBeforeDegradedTap);
+  });
+
+  it('never degrades under an explicit idb selection', async () => {
+    const { interactor, controller, base } = await createHarness({
+      env: { AGENT_DEVICE_IOS_SIMULATOR_BACKEND: 'idb' },
+      serverOptions: failingHid,
+    });
+
+    for (let attempt = 0; attempt <= DEGRADATION_FAILURE_THRESHOLD; attempt += 1) {
+      const error = await expectAppErrorRejection(interactor.tap(1, 2));
+      expect(error.details).toMatchObject({ reason: 'idb_grpc_error' });
+    }
+
+    expect(controller.isOperationFamilyDegraded(DEVICE.id, 'hid')).toBe(false);
+    expect(base.tap).not.toHaveBeenCalled();
+  });
+
+  it('counts consecutive gRPC failures only, resets on success, and clears on shutdown', async () => {
+    const controller = new SimulatorNativeController({ env: {} });
+    const fail = (error: unknown) => controller.recordOperationFailure(DEVICE.id, 'hid', error);
+    const grpc = simulatorNativeError('COMMAND_FAILED', 'boom', {
+      reason: SIMULATOR_NATIVE_REASONS.grpcError.reason,
+      dispatched: 'unknown',
+    });
+    const human = simulatorNativeError('DEVICE_IN_USE', 'human', {
+      reason: SIMULATOR_NATIVE_REASONS.humanHasControl.reason,
+      dispatched: 'no',
+    });
+    const stale = simulatorNativeError('COMMAND_FAILED', 'stale', {
+      reason: SIMULATOR_NATIVE_REASONS.staleObservationRequired.reason,
+      dispatched: 'no',
+    });
+    for (let round = 0; round < DEGRADATION_FAILURE_THRESHOLD; round += 1) {
+      [createRequestCanceledError(), human, stale].forEach(fail);
+    }
+    fail(grpc);
+    fail(grpc);
+    controller.recordOperationSuccess(DEVICE.id, 'hid');
+    fail(grpc);
+    fail(grpc);
+    expect(controller.isOperationFamilyDegraded(DEVICE.id, 'hid')).toBe(false);
+
+    fail(grpc);
+    expect(controller.isOperationFamilyDegraded(DEVICE.id, 'hid')).toBe(true);
+    expect(controller.isOperationFamilyDegraded('OTHER-SIM', 'hid')).toBe(false);
+
+    await controller.shutdown();
+    expect(controller.isOperationFamilyDegraded(DEVICE.id, 'hid')).toBe(false);
   });
 });
 

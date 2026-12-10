@@ -63,7 +63,12 @@ export async function resolveIdbCompanionBinary(
   const platform = deps.platform?.() ?? hostPlatform();
   if (platform !== 'darwin') return undefined;
 
-  const executableBundles = executableBundleCandidates(deps.execPath);
+  // A sibling companion only belongs to a Bun app bundle or another packaged executable. Under a
+  // plain `node`, its directory is a package-manager bin directory such as /usr/local/bin, where a
+  // sibling companion is Homebrew's and must be found by the Homebrew step below (#L3).
+  const executableBundles = usesExecutableBundleLayout(deps.execPath)
+    ? executableBundleCandidates(deps.execPath)
+    : [];
   const foundInBundle = await findFirstExecutable(executableBundles, accessExecutable);
   if (foundInBundle) return frozenResult(foundInBundle, 'executable-bundle');
 
@@ -108,14 +113,33 @@ async function isExecutableFile(filePath: string): Promise<boolean> {
 }
 
 function executableDir(execPath: (() => string | undefined) | undefined): string | undefined {
-  let resolved: string | undefined;
+  const resolved = resolveExecutablePath(execPath);
+  if (!resolved) return undefined;
+  return path.dirname(resolved);
+}
+
+function resolveExecutablePath(
+  execPath: (() => string | undefined) | undefined,
+): string | undefined {
   try {
-    resolved = execPath ? execPath() : hostNodeExecutablePath();
+    return execPath ? execPath() : hostNodeExecutablePath();
   } catch {
     return undefined;
   }
-  if (!resolved) return undefined;
-  return path.dirname(resolved);
+}
+
+/** Whether this runtime can ship a companion beside its executable. */
+function usesExecutableBundleLayout(execPath: (() => string | undefined) | undefined): boolean {
+  if ((globalThis as { Bun?: unknown }).Bun !== undefined) return true;
+  const resolved = resolveExecutablePath(execPath);
+  if (!resolved) return false;
+  return !isNodeExecutableBasename(path.basename(resolved));
+}
+
+/** Whether a basename is the plain Node.js runtime, whose directory is not an app bundle. */
+function isNodeExecutableBasename(basename: string): boolean {
+  const lowered = basename.toLowerCase();
+  return lowered === 'node' || lowered === 'node.exe';
 }
 
 /** Layouts a Tauri bundle or a Bun compiled executable can ship a companion in. */
@@ -126,6 +150,7 @@ function executableBundleCandidates(
   if (!execDir) return [];
   return [
     path.join(execDir, 'idb_companion'),
+    path.join(execDir, 'idb', 'Helpers', 'idb_companion'),
     path.join(execDir, 'idb', 'bin', 'idb_companion'),
     path.resolve(execDir, '..', 'Helpers', 'idb_companion'),
     path.resolve(execDir, '..', 'Resources', 'idb', 'bin', 'idb_companion'),
@@ -148,7 +173,9 @@ function projectBundleCandidates(
   }
   if (!projectRoot) return [];
   return [
+    path.join(projectRoot, 'vendor', 'idb', 'Helpers', 'idb_companion'),
     path.join(projectRoot, 'vendor', 'idb', 'bin', 'idb_companion'),
+    path.join(projectRoot, 'apple', 'idb', 'Helpers', 'idb_companion'),
     path.join(projectRoot, 'apple', 'idb', 'bin', 'idb_companion'),
   ];
 }

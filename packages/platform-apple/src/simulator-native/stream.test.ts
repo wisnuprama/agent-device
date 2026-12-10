@@ -151,4 +151,38 @@ describe('SimulatorScreenStreamController', () => {
     expect(second.stats().active).toBe(false);
     expect(server.recordedVideoStops).toBe(2);
   });
+
+  it('keeps the live stream running when the start signal aborts after it started', async () => {
+    const frames = Array.from({ length: 8 }, (_, index) => Buffer.from(`frame-${index}`));
+    const { server, session, controller } = await setup({
+      videoFrames: frames,
+      videoFrameDelayMs: 20,
+    });
+    const controllerAbort = new AbortController();
+    const received: SimulatorScreenFrame[] = [];
+
+    const handle = controller.start(session, {
+      signal: controllerAbort.signal,
+      onFrame: (frame) => received.push(frame),
+    });
+    await waitForCondition(() => received.length === 1, { label: 'the first frame' });
+
+    controllerAbort.abort();
+
+    await waitForCondition(() => received.length >= 3, { label: 'frames after the abort' });
+    expect(handle.stats().active).toBe(true);
+    expect(controller.activeStreamCount()).toBe(1);
+
+    await handle.stop();
+    expect(server.recordedVideoStops).toBe(1);
+  });
+
+  it('refuses to start from an already aborted signal', async () => {
+    const { session, controller } = await setup();
+    const aborted = new AbortController();
+    aborted.abort();
+
+    expect(() => controller.start(session, { signal: aborted.signal })).toThrow();
+    expect(controller.activeStreamCount()).toBe(0);
+  });
 });

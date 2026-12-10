@@ -125,6 +125,30 @@ describe('startIdbScreenRecording', () => {
     expect(server.recordedRecordStops).toBe(1);
   });
 
+  it('names the default 30 fps when the caller gives no encode option', async () => {
+    const { server, session } = await setup();
+
+    const handle = await startIdbScreenRecording(session, '/tmp/default-fps-recording.mp4');
+    await handle.stop();
+
+    expect(server.recordedRecordStarts[0]).toMatchObject({
+      filePath: '/tmp/default-fps-recording.mp4',
+      fps: 30,
+    });
+  });
+
+  it('leaves fps unset when the caller names another encode option', async () => {
+    const { server, session } = await setup();
+
+    const handle = await startIdbScreenRecording(session, '/tmp/scaled-recording.mp4', {
+      scaleFactor: 2,
+    });
+    await handle.stop();
+
+    expect(server.recordedRecordStarts[0]).toMatchObject({ scaleFactor: 2 });
+    expect(server.recordedRecordStarts[0]?.fps).toBeUndefined();
+  });
+
   it('records over a Unix domain socket', async () => {
     const { server, session } = await setup({ transport: 'uds' });
 

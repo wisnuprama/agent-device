@@ -37,6 +37,25 @@ import {
   type SimulatorScreenStreamOptions,
 } from './stream.ts';
 
+/** The native operation families the steady-state circuit breaker tracks per simulator. */
+export type SimulatorNativeOperationFamily = 'hid' | 'screenshot' | 'orientation';
+
+/**
+ * How many consecutive companion failures of one operation family on one simulator mark that family
+ * degraded under `auto`. Later calls of the family then skip the companion for the XCTest or
+ * `simctl` path until the controller shuts down.
+ */
+export const DEGRADATION_FAILURE_THRESHOLD = 3;
+
+/** The failure reasons that count toward a degraded operation family. */
+const DEGRADING_REASONS: ReadonlySet<string> = new Set<string>([
+  SIMULATOR_NATIVE_REASONS.grpcError.reason,
+  SIMULATOR_NATIVE_REASONS.timeout.reason,
+  SIMULATOR_NATIVE_REASONS.protocolError.reason,
+]);
+
+type DegradationEntry = { consecutiveFailures: number; degraded: boolean };
+
 /** Everything one controller needs; a manager, arbitrator, or stream pool may be shared in tests. */
 export type SimulatorNativeControllerOptions = Readonly<{
   env: Readonly<EnvMap>;
@@ -58,10 +77,16 @@ export class SimulatorNativeController {
   readonly streams: SimulatorScreenStreamController;
   /** Native recordings that have not finished; {@link shutdown} stops each one before it closes. */
   private readonly activeRecordings = new Set<IdbRecordingHandle>();
+  /** Consecutive failures and the degraded verdict, per simulator and operation family. */
+  private readonly degradation = new Map<string, DegradationEntry>();
 
   constructor(options: SimulatorNativeControllerOptions) {
     this.backend = readIosSimulatorBackend(options.env);
-    this.transport = resolveEffectiveIdbTransport(readIdbTransportMode(options.env));
+    // The XCTest escape hatch never reads the transport, so a bad transport value cannot break it.
+    this.transport =
+      this.backend === 'xctest'
+        ? 'uds'
+        : resolveEffectiveIdbTransport(readIdbTransportMode(options.env));
     this.manager =
       options.manager ?? new IdbCompanionManager({ env: options.env, transport: this.transport });
     this.arbitrator = options.arbitrator ?? createSimulatorControlArbitrator();
@@ -146,10 +171,58 @@ export class SimulatorNativeController {
   }
 
   /**
+   * Whether `family` on `deviceId` failed often enough in a row that later calls should skip the
+   * companion. Only `auto` degrades; an explicit `idb` selection always tries the companion and
+   * surfaces its failure.
+   */
+  isOperationFamilyDegraded(deviceId: string, family: SimulatorNativeOperationFamily): boolean {
+    if (this.backend !== 'auto') return false;
+    return this.degradation.get(degradationKey(deviceId, family))?.degraded === true;
+  }
+
+  /** Records one native success of `family` on `deviceId`; it resets the failure count. */
+  recordOperationSuccess(deviceId: string, family: SimulatorNativeOperationFamily): void {
+    const entry = this.degradation.get(degradationKey(deviceId, family));
+    if (entry !== undefined) entry.consecutiveFailures = 0;
+  }
+
+  /**
+   * Records one native failure of `family` on `deviceId`. Only a gRPC error, a timeout, or a protocol
+   * break counts under `auto`; a cancellation, a human-control refusal, and an availability failure
+   * leave the count as it is. The call that fails is never replayed: only later calls skip the
+   * companion once the family is degraded.
+   */
+  recordOperationFailure(
+    deviceId: string,
+    family: SimulatorNativeOperationFamily,
+    error: unknown,
+  ): void {
+    if (this.backend !== 'auto' || !isDegradingFailure(error)) return;
+    const key = degradationKey(deviceId, family);
+    const entry = this.degradation.get(key) ?? { consecutiveFailures: 0, degraded: false };
+    this.degradation.set(key, entry);
+    entry.consecutiveFailures += 1;
+    if (entry.degraded || entry.consecutiveFailures < DEGRADATION_FAILURE_THRESHOLD) return;
+    entry.degraded = true;
+    emitDiagnostic({
+      level: 'warn',
+      phase: 'ios_simulator_native_family_degraded',
+      data: {
+        deviceId,
+        family,
+        consecutiveFailures: entry.consecutiveFailures,
+        error: errorMessage(error),
+        hint: 'Later calls of this kind use the XCTest or simctl path until the companion pool restarts.',
+      },
+    });
+  }
+
+  /**
    * Stops every recording (so each `.mp4` is finalized), every stream, terminates every companion,
-   * and drops every lease this controller holds.
+   * and drops every lease and every degraded verdict this controller holds.
    */
   async shutdown(): Promise<void> {
+    this.degradation.clear();
     const recordings = [...this.activeRecordings];
     this.activeRecordings.clear();
     await Promise.allSettled(recordings.map(async (recording) => await recording.stop()));
@@ -182,6 +255,13 @@ const sharedControllers = new Map<string, SimulatorNativeController>();
 const runtimeOwners = new Set<symbol>();
 
 /**
+ * True after the last live owner released the pool, until a new owner registers or an active
+ * operation asks for a controller. A late fire-and-forget warm reads it, so it never starts a
+ * companion that no owner will stop.
+ */
+let sharedPoolClosed = false;
+
+/**
  * The process-lived controller for `env`. Every caller with the same backend configuration shares
  * one pre-warmed companion pool, one arbitrator, and one stream pool (ADR 0002, ADR 0019), so two
  * requests for one simulator never start two companions. A caller with a different backend,
@@ -192,11 +272,44 @@ export function getSharedSimulatorNativeController(
   env: Readonly<EnvMap>,
 ): SimulatorNativeController {
   const fingerprint = controllerFingerprint(env);
+  // An active operation needs the pool, so it opens it again.
+  sharedPoolClosed = false;
   const existing = sharedControllers.get(fingerprint);
   if (existing !== undefined) return existing;
   const created = createSimulatorNativeController({ env });
   sharedControllers.set(fingerprint, created);
   return created;
+}
+
+/**
+ * The process-lived controller for `env` when one already exists, and `undefined` otherwise. It
+ * never creates a controller and never opens a closed pool, so an observation hook may call it at
+ * no cost when the native backend is not in use. A bad backend value answers `undefined`.
+ */
+export function peekSharedSimulatorNativeController(
+  env: Readonly<EnvMap>,
+): SimulatorNativeController | undefined {
+  try {
+    return sharedControllers.get(controllerFingerprint(env));
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Whether a background warm may start a companion now. It answers `false` after the last owner
+ * released the pool, so a warm that fires late never leaves an orphan companion behind.
+ */
+export function canWarmSharedSimulatorNativeController(): boolean {
+  return !sharedPoolClosed;
+}
+
+/**
+ * Opens the shared pool again after the last owner released it, for a new owner that holds the pool
+ * without a registration of its own (the Apple platform runtime). It creates no controller.
+ */
+export function reopenSharedSimulatorNativePool(): void {
+  sharedPoolClosed = false;
 }
 
 /**
@@ -206,6 +319,7 @@ export function getSharedSimulatorNativeController(
 export function registerSimulatorNativeRuntimeOwner(): symbol {
   const owner = Symbol('simulator-native-runtime-owner');
   runtimeOwners.add(owner);
+  sharedPoolClosed = false;
   return owner;
 }
 
@@ -215,7 +329,10 @@ export function registerSimulatorNativeRuntimeOwner(): symbol {
  */
 export async function releaseSimulatorNativeRuntimeOwner(owner: symbol): Promise<void> {
   if (!runtimeOwners.delete(owner)) return;
-  if (runtimeOwners.size > 0 || sharedControllers.size === 0) return;
+  if (runtimeOwners.size > 0) return;
+  // Closed before the shutdown awaits, so a warm that fires while the pool stops spawns nothing.
+  sharedPoolClosed = true;
+  if (sharedControllers.size === 0) return;
   await shutdownSharedSimulatorNativeController();
 }
 
@@ -229,10 +346,23 @@ export async function shutdownSharedSimulatorNativeController(): Promise<void> {
 /** The configuration a shared controller is built from; equal fingerprints share one controller. */
 function controllerFingerprint(env: Readonly<EnvMap>): string {
   const backend = readIosSimulatorBackend(env);
-  const transport = resolveEffectiveIdbTransport(readIdbTransportMode(env));
+  // The XCTest escape hatch never reads the transport, so a bad transport value cannot break it.
+  const transport =
+    backend === 'xctest' ? '' : resolveEffectiveIdbTransport(readIdbTransportMode(env));
   const binary = env[IDB_COMPANION_BIN_ENV]?.trim() ?? '';
   const developerDir = env.DEVELOPER_DIR?.trim() ?? '';
   return [backend, transport, binary, developerDir].join('\0');
+}
+
+function degradationKey(deviceId: string, family: SimulatorNativeOperationFamily): string {
+  return `${family}\0${deviceId}`;
+}
+
+/** A gRPC error, a timeout, or a protocol break that is not a cancellation. */
+function isDegradingFailure(error: unknown): boolean {
+  if (isAbortFailure(error) || !(error instanceof AppError)) return false;
+  const reason = error.details?.reason;
+  return typeof reason === 'string' && DEGRADING_REASONS.has(reason);
 }
 
 /** A cancellation in any of its shapes: the typed canceled error or a DOM `AbortError`. */

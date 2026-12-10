@@ -36,6 +36,7 @@ export type SimulatorScreenStreamOptions = Readonly<{
   compressionQuality?: number;
   avgBitrate?: number;
   keyFrameRate?: number;
+  /** Guards only this startup; the live stream ignores it after the start request is written. */
   signal?: AbortSignal;
   onFrame?: (frame: SimulatorScreenFrame) => void;
   onEnd?: (reason: string) => void;
@@ -47,7 +48,14 @@ export type SimulatorScreenStreamHandle = Readonly<{
   streamId: string;
   udid: string;
   format: SimulatorScreenStreamFormat;
-  /** Marks whether the caller consumes frames; a paused stream drops new frames instead. */
+  /**
+   * Marks whether the caller consumes frames; a paused stream drops new frames instead.
+   *
+   * `MJPEG` sends whole independent frames, so dropping is lossless. `H264` sends an Annex-B byte
+   * chunk stream, where a dropped chunk corrupts decode until the next keyframe. For a true 0%
+   * idle-CPU pause on `H264`, use `stop()` and start a new stream instead of pausing: dropping
+   * chunks only saves the consumer's work, not the encoder's.
+   */
   setFramesWanted: (wanted: boolean) => void;
   stats: () => Readonly<{
     deliveredFrames: number;
@@ -68,17 +76,23 @@ export class SimulatorScreenStreamController {
   private readonly streams = new Map<string, ActiveStream>();
   private nextStreamId = 1;
 
-  /** Opens one live screen stream on `session` and returns the handle that drives it. */
+  /**
+   * Opens one live screen stream on `session` and returns the handle that drives it.
+   *
+   * `options.signal` guards only this startup. The stream is detached from it once the start
+   * request is written, so a request signal aborting later never kills a stream the caller asked
+   * to keep; only {@link SimulatorScreenStreamHandle.stop} ends it.
+   */
   start(
     session: IdbCompanionSession,
     options: SimulatorScreenStreamOptions = {},
   ): SimulatorScreenStreamHandle {
+    options.signal?.throwIfAborted();
     const format = options.format ?? IDB_VIDEO_FORMATS.H264;
     const streamId = `screen-${session.udid}-${this.nextStreamId}`;
     this.nextStreamId += 1;
-    const stream = session.client.bidiStream(IDB_METHODS.videoStream, {
-      signal: options.signal,
-    });
+    // The signal is deliberately not passed on: it would stay attached for the stream's lifetime.
+    const stream = session.client.bidiStream(IDB_METHODS.videoStream, {});
     const ended = Promise.withResolvers<void>();
     let active = true;
     let framesWanted = true;

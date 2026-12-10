@@ -13,7 +13,11 @@ import type { Point } from '@agent-device/kernel/snapshot';
 import type { EnvMap } from '@agent-device/kernel/source-value';
 
 import { isAppleFoldableSimulator } from '../foldable/orientation.ts';
-import { getSharedSimulatorNativeController, type SimulatorNativeController } from './index.ts';
+import {
+  getSharedSimulatorNativeController,
+  type SimulatorNativeController,
+  type SimulatorNativeOperationFamily,
+} from './index.ts';
 import {
   SIMULATOR_NATIVE_REASONS,
   isSafeToFallbackToXctest,
@@ -42,35 +46,115 @@ const MIN_SPAN_PX = 1;
 const DEFAULT_IOS_LONG_PRESS_MS = 800;
 
 /**
- * Interactor methods that change the device and have no native route. Each runs on `base` under
- * the control lease, so a human holding the simulator refuses it before anything is dispatched.
+ * How the native interactor serves each {@link Interactor} method:
+ *
+ * - `native`: an explicit handler below tries the companion under the control lease and falls back
+ *   to `base` only when that is safe.
+ * - `arbitrated`: runs on `base` under the control lease, so a human holding the simulator refuses
+ *   it before anything is dispatched.
+ * - `observation`: runs on `base` and counts as a fresh observation for the lease.
+ * - `readonly`: reads the device and passes through to `base` unchanged.
+ *
+ * The map names every key of `Interactor`, so a method added there fails to compile until it is
+ * routed here; no new mutation can reach `base` without the lease by accident.
  */
-const ARBITRATED_BASE_METHODS = [
-  'open',
-  'openDevice',
-  'close',
-  'tapRef',
-  'fillRef',
-  'alternateClick',
-  'actionButton',
-  'writeClipboard',
-  'setSetting',
-  'acceptAlert',
-  'dismissAlert',
-  'unlockOrientation',
-  'volumeUp',
-  'volumeDown',
-  'power',
-  'mute',
-  'sleep',
-  'wake',
-  'mediaPlayPause',
-  'mediaNext',
-  'mediaPrevious',
-  'mediaRewind',
-  'mediaFastForward',
-  'tvRemote',
-] as const satisfies readonly (keyof Interactor)[];
+type InteractorMethodRoute = 'native' | 'arbitrated' | 'observation' | 'readonly';
+
+const INTERACTOR_METHOD_ROUTES = {
+  open: 'arbitrated',
+  openDevice: 'arbitrated',
+  close: 'arbitrated',
+  tap: 'native',
+  pressPoint: 'native',
+  alternateClick: 'arbitrated',
+  tapRef: 'arbitrated',
+  tapElementSelector: 'arbitrated',
+  doubleTap: 'native',
+  longPress: 'native',
+  appState: 'readonly',
+  hover: 'arbitrated',
+  hoverRef: 'arbitrated',
+  // The runner books its text-entry tap witness on focus, which the next `type` confirms.
+  focus: 'arbitrated',
+  // The runner confirms the focused text input (`TextEntryFocusNotConfirmed`, `textEntryRoute`);
+  // companion HID text cannot, so it could succeed with no field focused.
+  type: 'arbitrated',
+  fill: 'arbitrated',
+  fillRef: 'arbitrated',
+  scroll: 'arbitrated',
+  screenshot: 'observation',
+  setViewport: 'arbitrated',
+  snapshot: 'observation',
+  readTextAtPoint: 'readonly',
+  findText: 'readonly',
+  gestureViewport: 'readonly',
+  readDisplayDensity: 'readonly',
+  back: 'arbitrated',
+  home: 'native',
+  setOrientation: 'native',
+  unlockOrientation: 'arbitrated',
+  performGesture: 'native',
+  appSwitcher: 'native',
+  tvRemote: 'arbitrated',
+  actionButton: 'arbitrated',
+  shake: 'native',
+  lockScreen: 'native',
+  unlockScreen: 'native',
+  lockScreenStatus: 'readonly',
+  volumeUp: 'arbitrated',
+  volumeDown: 'arbitrated',
+  power: 'arbitrated',
+  mute: 'arbitrated',
+  sleep: 'arbitrated',
+  wake: 'arbitrated',
+  mediaPlayPause: 'arbitrated',
+  mediaNext: 'arbitrated',
+  mediaPrevious: 'arbitrated',
+  mediaRewind: 'arbitrated',
+  mediaFastForward: 'arbitrated',
+  keyboardStatus: 'readonly',
+  keyboardDismiss: 'arbitrated',
+  keyboardEnter: 'arbitrated',
+  readClipboard: 'readonly',
+  writeClipboard: 'arbitrated',
+  setSetting: 'arbitrated',
+  readSetting: 'readonly',
+  readAlert: 'readonly',
+  awaitAlert: 'readonly',
+  acceptAlert: 'arbitrated',
+  dismissAlert: 'arbitrated',
+} as const satisfies Record<keyof Interactor, InteractorMethodRoute>;
+
+type InteractorMethodsRoutedAs<Route extends InteractorMethodRoute> = {
+  [
+    Method in keyof typeof INTERACTOR_METHOD_ROUTES
+  ]: (typeof INTERACTOR_METHOD_ROUTES)[Method] extends Route ? Method : never;
+}[keyof typeof INTERACTOR_METHOD_ROUTES];
+
+/** The methods with an explicit native handler; each names the operation family it degrades. */
+type NativeMethod = InteractorMethodsRoutedAs<'native'>;
+
+/** Interactor methods that change the device and have no native route. */
+const ARBITRATED_BASE_METHODS = (
+  Object.keys(INTERACTOR_METHOD_ROUTES) as (keyof typeof INTERACTOR_METHOD_ROUTES)[]
+).filter(
+  (method): method is InteractorMethodsRoutedAs<'arbitrated'> =>
+    INTERACTOR_METHOD_ROUTES[method] === 'arbitrated',
+);
+
+/** A press series spaced closer than this (ms) keeps the runner's own timing. */
+const MIN_NATIVE_PRESS_INTERVAL_MS = 50;
+
+/**
+ * The confirmations that mean the requested orientation was applied. A companion answers
+ * `UNOBSERVABLE` whenever the foreground app controls its interface orientation, and an older one
+ * answers `UNSPECIFIED`; both still applied the device orientation.
+ */
+const APPLIED_ORIENTATION_CONFIRMATIONS: ReadonlySet<number> = new Set<number>([
+  IDB_POSTURE_CONFIRMATIONS.APPLIED,
+  IDB_POSTURE_CONFIRMATIONS.UNOBSERVABLE,
+  IDB_POSTURE_CONFIRMATIONS.UNSPECIFIED,
+]);
 
 const NATIVE_ORIENTATIONS: Readonly<Record<DeviceRotation, IdbHidOrientationType>> = {
   portrait: IDB_HID_ORIENTATIONS.PORTRAIT,
@@ -88,13 +172,15 @@ type NativeMutationOptions = Readonly<{
 
 /**
  * Wraps `base` so a local iPhone or iPad simulator serves taps, presses, swipes, pinches,
- * hardware buttons, lock, shake, and rotation through the bundled `idb_companion`. Typing stays on
- * `base`, which confirms the focused text input. Every mutation runs under the control lease, so a
+ * hardware buttons, lock, shake, and rotation through the bundled `idb_companion`. Focus and typing
+ * stay on `base`, which books and confirms the focused text input, and a foldable simulator stays on
+ * `base`, which maps the lit panel. Every mutation runs under the control lease, so a
  * human holding the simulator refuses the call before anything is dispatched. A native attempt
  * falls back to `base` only when it proved it reached nothing and the companion was unavailable
  * (see `isSafeToFallbackToXctest`); an attempt that may have landed, a canceled one, or one a
- * human interrupted is never replayed (ADR 0005, ADR 0011). Any device the controller cannot
- * serve gets `base` itself.
+ * human interrupted is never replayed (ADR 0005, ADR 0011). Under `auto`, a family of native
+ * calls that failed repeatedly on one simulator is degraded, and later calls of it go to `base`
+ * directly. Any device the controller cannot serve gets `base` itself.
  */
 export function iosSimulatorNativeInteractor(
   base: Interactor,
@@ -126,7 +212,7 @@ export function iosSimulatorNativeInteractor(
   };
 
   const withNativeMutation = async <T>(
-    action: string,
+    action: NativeMethod,
     nativeFn: (client: IdbSimulatorClient, signal: AbortSignal) => Promise<T>,
     fallbackFn: () => Promise<T>,
     mutationOptions: NativeMutationOptions = {},
@@ -141,12 +227,31 @@ export function iosSimulatorNativeInteractor(
         if (mutationOptions.skipNative && (await mutationOptions.skipNative())) {
           return await fallback();
         }
-        const client = await controller.tryGetClient(device, { signal: leaseSignal });
+        const family = operationFamilyOf(action);
+        if (controller.isOperationFamilyDegraded(device.id, family)) {
+          emitDiagnostic({
+            level: 'debug',
+            phase: 'ios_simulator_native_fallback',
+            data: { action, deviceId: device.id, reason: 'family_degraded', family },
+          });
+          return await fallback();
+        }
+        let client: IdbSimulatorClient | undefined;
+        try {
+          client = await controller.tryGetClient(device, { signal: leaseSignal });
+        } catch (error) {
+          if (!leaseSignal.aborted) controller.recordOperationFailure(device.id, family, error);
+          throw error;
+        }
         if (client === undefined) return await fallback();
         try {
-          return await nativeFn(client, leaseSignal);
+          const result = await nativeFn(client, leaseSignal);
+          controller.recordOperationSuccess(device.id, family);
+          return result;
         } catch (error) {
           if (leaseSignal.aborted) throw interruptedWrite(error, leaseSignal);
+          // The failing call itself never replays; only later calls skip a degraded family.
+          controller.recordOperationFailure(device.id, family, error);
           if (!isSafeToFallbackToXctest(error)) throw error;
           emitDiagnostic({
             level: 'debug',
@@ -184,6 +289,7 @@ export function iosSimulatorNativeInteractor(
         return {};
       },
       async () => await base.pressPoint!(point, pressOptions),
+      unlessFoldable,
     );
 
   const nativeGesture = async (plan: GesturePlan) => {
@@ -220,23 +326,8 @@ export function iosSimulatorNativeInteractor(
           return {};
         },
         async () => await base.tap(x, y),
+        unlessFoldable,
       ),
-    focus: async (x, y) =>
-      await withNativeMutation<PointerResult>(
-        'focus',
-        async (client, signal) => {
-          await client.tap(x, y, { signal });
-          return {};
-        },
-        async () => await base.focus(x, y),
-      ),
-    // The runner confirms the focused text input (`TextEntryFocusNotConfirmed`, `textEntryRoute`);
-    // companion HID text cannot, so it could succeed with no field focused.
-    type: async (text, delayMs) =>
-      await withArbitratedBase(async () => await base.type(text, delayMs)),
-    fill: async (...args) => await withArbitratedBase(async () => await base.fill(...args)),
-    scroll: async (...args) => await withArbitratedBase(async () => await base.scroll(...args)),
-    back: async (...args) => await withArbitratedBase(async () => await base.back(...args)),
     setOrientation: async (orientation) =>
       await withNativeMutation(
         'setOrientation',
@@ -245,7 +336,7 @@ export function iosSimulatorNativeInteractor(
             confirm: true,
             signal,
           });
-          if (response.confirmation !== IDB_POSTURE_CONFIRMATIONS.APPLIED) {
+          if (!APPLIED_ORIENTATION_CONFIRMATIONS.has(response.confirmation)) {
             throw unconfirmedError(device, 'orientation', orientation);
           }
           return { orientation };
@@ -275,11 +366,6 @@ export function iosSimulatorNativeInteractor(
       await withArbitratedBase(async () => await bound(...args));
   }
 
-  if (base.tapElementSelector) {
-    const tapElementSelector = base.tapElementSelector.bind(base);
-    interactor.tapElementSelector = async (selector) =>
-      await withArbitratedBase(async () => await tapElementSelector(selector));
-  }
   if (base.pressPoint) {
     const basePressPoint = base.pressPoint.bind(base);
     interactor.pressPoint = async (point, pressOptions) => {
@@ -299,6 +385,7 @@ export function iosSimulatorNativeInteractor(
           return {};
         },
         async () => await baseDoubleTap(x, y),
+        unlessFoldable,
       );
   }
   interactor.longPress = async (x, y, durationMs) =>
@@ -309,6 +396,7 @@ export function iosSimulatorNativeInteractor(
         return {};
       },
       async () => await base.longPress(x, y, durationMs),
+      unlessFoldable,
     );
   if (base.performGesture) interactor.performGesture = nativeGesture;
   if (base.home) {
@@ -341,6 +429,7 @@ export function iosSimulatorNativeInteractor(
           if (!response.locked) throw unconfirmedError(device, 'lock state', 'locked');
         },
         async () => await baseLockScreen(),
+        unlessFoldable,
       );
   }
   if (base.unlockScreen) {
@@ -353,6 +442,7 @@ export function iosSimulatorNativeInteractor(
           if (response.locked) throw unconfirmedError(device, 'lock state', 'unlocked');
         },
         async () => await baseUnlockScreen(),
+        unlessFoldable,
       );
   }
   if (base.shake) {
@@ -362,24 +452,28 @@ export function iosSimulatorNativeInteractor(
         'shake',
         async (client, signal) => await client.shake({ signal }),
         async () => await baseShake(),
+        unlessFoldable,
       );
-  }
-  if (base.keyboardDismiss) {
-    const keyboardDismiss = base.keyboardDismiss.bind(base);
-    interactor.keyboardDismiss = async () =>
-      await withArbitratedBase(async () => await keyboardDismiss());
-  }
-  if (base.keyboardEnter) {
-    const keyboardEnter = base.keyboardEnter.bind(base);
-    interactor.keyboardEnter = async () =>
-      await withArbitratedBase(async () => await keyboardEnter());
   }
   return interactor;
 }
 
-/** A press the companion can serve whole: a primary-button press with no runner-side admission. */
+/**
+ * A press the companion can serve whole: a primary-button press with no runner-side admission, no
+ * jitter, and, for a series, presses spaced far enough apart. The runner keeps jitter, a fast or
+ * zero-interval series, and the step results it reports for them.
+ */
 function isNativePress(options: PressPointOptions): boolean {
-  return options.button === 'primary' && options.coordinateTapTextInputEvidence === undefined;
+  if (options.button !== 'primary' || options.coordinateTapTextInputEvidence !== undefined) {
+    return false;
+  }
+  if (options.jitterPx > 0) return false;
+  return options.count <= 1 || options.intervalMs >= MIN_NATIVE_PRESS_INTERVAL_MS;
+}
+
+/** The circuit-breaker family a native method counts toward. */
+function operationFamilyOf(action: NativeMethod): SimulatorNativeOperationFamily {
+  return action === 'setOrientation' ? 'orientation' : 'hid';
 }
 
 type NativeGestureRoute =
