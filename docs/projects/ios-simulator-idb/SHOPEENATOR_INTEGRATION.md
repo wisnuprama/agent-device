@@ -3,9 +3,9 @@
 **Status:** Handoff for the Shopeenator production cutover.  
 **Branch:** `perf/ios-simulator-control`.  
 **Applies to:** `agent-device` used standalone, and `agent-device` embedded in Shopeenator (Tauri + Rust + Bun `bun build --compile`).  
-**Related:** [PRD.md](./PRD.md) | [TECH_DESIGN.md](./TECH_DESIGN.md) | [MESSAGE_BOARD.md](./MESSAGE_BOARD.md) | [ADR 0042](../../adr/0042-ios-simulator-idb-companion.md)
+**Related:** [PRD.md](./PRD.md) (see [PRD section 0, Current Status](./PRD.md#0-current-status) for overall progress) | [TECH_DESIGN.md](./TECH_DESIGN.md) | [MESSAGE_BOARD.md](./MESSAGE_BOARD.md) | [ADR 0042](../../adr/0042-ios-simulator-idb-companion.md)
 
-This guide records the Wave 6 audit decisions and the Wave 7 fixes. It also lists the four architecture items that Wave 7 defers. Do not start the Shopeenator production cutover before the four deferred items are done.
+This guide records the Wave 6 audit decisions and the Wave 7 fixes. It also lists the four architecture items that Wave 7 defers. Do not start the Shopeenator production cutover before the four deferred items are done. The [PRD goals](./PRD.md#2-goals) define what each item must deliver.
 
 ---
 

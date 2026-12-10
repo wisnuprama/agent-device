@@ -4,6 +4,7 @@
 **Last Updated:** 2026-12-10  
 **Pull Request:** [wisnuprama/agent-device#1](https://github.com/wisnuprama/agent-device/pull/1) (head `6c6b01a39`)  
 **Branch:** `perf/ios-simulator-control`  
+**Related:** [Shopeenator Integration Guide](./SHOPEENATOR_INTEGRATION.md) | [TECH_DESIGN.md](./TECH_DESIGN.md) | [MESSAGE_BOARD.md](./MESSAGE_BOARD.md) | [ADR 0042](../../adr/0042-ios-simulator-idb-companion.md)  
 **Distribution Target:** Shopeenator desktop app (Tauri + Rust + Bun single-file executable) and standard `agent-device` CLI / MCP / SDK.
 
 ## 0. Current Status
@@ -13,14 +14,15 @@
 | Implementation (Waves 1 to 8) | Done. Merged into PR #1. |
 | Linux verification | Done. 542/542 Vitest tests, 48/48 layering tests, `oxlint`, `oxfmt`, `tsc -b`, `tsdown`. |
 | Independent reviews | Done. DeepSeek V4.1 Flash wire review, Opus 5.5 safety review, three Opus 5.5 audits (architecture, bugs, regressions), Opus 5.5 final review. All P0, P1, and P2 findings are fixed. |
-| macOS host verification | Not started. Follow the checklist in section 5 and in `MESSAGE_BOARD.md`. |
-| Shopeenator integration | Deferred. Follow `SHOPEENATOR_INTEGRATION.md`. |
+| macOS host verification | Not started. Follow the checklist in [section 5](#5-acceptance-criteria) and the [Mac host bring-up sequence](./SHOPEENATOR_INTEGRATION.md#4-mac-host-bring-up-verification-sequence). |
+| Shopeenator integration | Deferred. Follow the [Shopeenator Integration Guide](./SHOPEENATOR_INTEGRATION.md). |
 
 **Goals that are only partly done (deferred to Shopeenator integration):**
 
-- **Goal 3 (live display feed):** The stream controller works in the daemon. There is no HTTP or WebSocket route for the Shopeenator Rust host yet.
-- **Goal 5 (native recording):** The recording helper exists. The `record start` host still uses `simctl recordVideo` because it gives durable markers. The native recording seam is documented in `SHOPEENATOR_INTEGRATION.md`.
-- **Goal 6 (arbitration):** The arbitrator works in the daemon. It is not yet unified with the daemon hold API (`/admin/human-control/holds`) in one `LeaseRegistry`.
+- **Goal 3 (live display feed):** The stream controller works in the daemon. There is no HTTP or WebSocket route for the Shopeenator Rust host yet. See [Integration Guide 2.B](./SHOPEENATOR_INTEGRATION.md#2b-expose-the-live-video-stream-to-the-shopeenator-rust-and-tauri-ui).
+- **Goal 5 (native recording):** The recording helper exists. The `record start` host still uses `simctl recordVideo` because it gives durable markers. See [Integration Guide 2.D](./SHOPEENATOR_INTEGRATION.md#2d-native-recording-needs-a-durable-identity-seam).
+- **Goal 6 (arbitration):** The arbitrator works in the daemon. It is not yet unified with the daemon hold API (`/admin/human-control/holds`) in one `LeaseRegistry`. See [Integration Guide 2.A](./SHOPEENATOR_INTEGRATION.md#2a-unify-the-human-control-lease-with-the-daemon-leaseregistry).
+- **Goal 1 (persistent companion):** Companions are owned by one daemon process. Durable process records and sharing across daemons are not done. See [Integration Guide 2.C](./SHOPEENATOR_INTEGRATION.md#2c-durable-process-ownership-and-multi-daemon-sharing).
 
 ## 1. Problem Statement
 
@@ -67,6 +69,6 @@ Current local iOS Simulator control in `agent-device` has high per-action and di
 - Independent DeepSeek V4.1 Flash and Claude Opus 5.5 code reviews completed and all findings fixed.
 
 ### Mac Host (Not Started)
-- Stage bundled `idb_companion` with `scripts/bundle-idb-companion.sh` and verify `bun build --compile` executable resolves it cleanly.
+- Stage bundled `idb_companion` with `scripts/bundle-idb-companion.sh` (see [Integration Guide section 3](./SHOPEENATOR_INTEGRATION.md#3-macos-bundling-bun-single-file-executable-and-notarization-playbook)) and verify `bun build --compile` executable resolves it cleanly.
 - Measure first-frame latency (< 2 s), sustained live stream rate (45 to 60 fps during animation), idle CPU restoration on stream stop, screenshot latency vs `simctl`, and median touch-to-pixel latency (< 150 ms).
 - Run differential tests comparing `AGENT_DEVICE_IOS_SIMULATOR_BACKEND=idb` vs `xctest` on the same arm64 Mac, Xcode, app, and interaction trace (including foldable iPhone Duo display handling and scoped `--ios-simulator-device-set`).
