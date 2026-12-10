@@ -2,7 +2,8 @@
 
 **Companion PRD:** [PRD.md](./PRD.md)  
 **Tracking Board:** [MESSAGE_BOARD.md](./MESSAGE_BOARD.md)  
-**ADR:** [0042-ios-simulator-idb-companion.md](../../adr/0042-ios-simulator-idb-companion.md)
+**ADR:** [0042-ios-simulator-idb-companion.md](../../adr/0042-ios-simulator-idb-companion.md)  
+**Future Work:** [GAP_ANALYSIS.md](./GAP_ANALYSIS.md)
 
 ## 1. Architecture Overview
 
