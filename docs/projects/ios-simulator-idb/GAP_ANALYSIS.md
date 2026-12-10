@@ -28,22 +28,26 @@ agent-device is ahead in control arbitration, semantics (selectors, refs, replay
 
 ## 3. Comparison
 
-| Area | Claude Desktop | agent-device (PR #1) | Gap |
-| --- | --- | --- | --- |
-| Native processes | One helper (`claude-ios-sim`) owns HID, display, and accessibility | Three: `idb_companion`, AX bridge, XCTest runner | Medium (G7) |
-| Warm-up | `warmIosHelper`, `warmHid`, `inputReady` before first use | Companion warmed on `open` and `keepHot`. AX bridge stops after 60 s idle | Small (G1) |
-| Host protocol | Length-prefixed JSON and binary frames over stdin/stdout | gRPC over HTTP/2 (TCP loopback or UDS) | None |
-| Screenshots | Framebuffer | Framebuffer through the companion | None |
-| Live display | IOSurface shared into a native macOS view; H.264 (VideoToolbox) as fallback | H.264 / MJPEG stream controller; no route to the UI yet | Large (G2) |
-| Basic HID | DTUHID (XPC) or Indigo, chosen at runtime | Indigo through the companion | Small (G8) |
-| Free-form gestures | `touch_path`, `touch2_path` with per-sample timing | Native only for uniform linear paths and pinch; others use XCTest | Medium (G5) |
-| Text entry | HID `text`, AX set value, `set_clipboard` | XCTest runner only | Medium (G4) |
-| Ref actions | AX activation and semantic find in the bridge | `click @ref` becomes a HID point tap; bridge is read-only | Small to medium (G3) |
-| Reads (`findText`, `readTextAtPoint`) | AX bridge | XCTest runner | Medium (G3) |
-| AX fallback | Host-side CoreSimulator accessibility | XCTest | Small |
-| Recovery | Helper health events; HID reset and reconnect | Circuit breaker disables the family until daemon restart | Medium (G6) |
-| Control sharing | Not described | `agent` / `human` / `handoff` lease | agent-device ahead (2.A open) |
-| Semantics and portability | One Simulator pane | Selectors, refs, replay, physical devices, Android, remote | agent-device ahead |
+The table is sorted by gap size, largest first. The "Slower side" column says which system is slower in that area. Every speed statement is an architecture estimate, not a measurement.
+
+| Area | Claude Desktop | agent-device (PR #1) | Gap | Slower side |
+| --- | --- | --- | --- | --- |
+| Live display | IOSurface shared into a native macOS view; H.264 (VideoToolbox) as fallback | H.264 / MJPEG stream controller; no route to the UI yet | Large (G2) | **agent-device.** Shopeenator still polls a PNG every 700 ms (about 1.4 fps). Even after 2.B, H.264 adds encode, copy, and decode steps that a shared surface does not have. |
+| Text entry | HID `text`, AX set value, `set_clipboard` | XCTest runner only | Medium (G4) | **agent-device.** Each `type` or `fill` crosses the runner (estimate: a few hundred ms more for each call). |
+| Reads (`findText`, `readTextAtPoint`) | AX bridge | XCTest runner | Medium (G3) | **agent-device.** Each read crosses the runner instead of the already-running bridge. |
+| Free-form gestures | `touch_path`, `touch2_path` with per-sample timing | Native only for uniform linear paths and pinch; others use XCTest | Medium (G5) | **agent-device** for curved, timed, and multi-finger paths. Same speed for straight swipes and pinch. |
+| Recovery | Helper health events; HID reset and reconnect | Circuit breaker disables the family until daemon restart | Medium (G6) | **agent-device** after a failure. A stuck companion can stall a call for up to 15 s, and a degraded family stays on the slower XCTest path until the daemon restarts. No difference while healthy. |
+| Native processes | One helper (`claude-ios-sim`) owns HID, display, and accessibility | Three: `idb_companion`, AX bridge, XCTest runner | Medium (G7) | **agent-device** at `open` and on recovery: three processes to start and check, including an `xcodebuild` runner. About the same for each action once all are warm. |
+| Ref actions | AX activation and semantic find in the bridge | `click @ref` becomes a HID point tap; bridge is read-only | Small to medium (G3) | **About the same** for normal `click @ref` (both native). **agent-device** is slower only when a ref action falls back to the runner. |
+| Warm-up | `warmIosHelper`, `warmHid`, `inputReady` before first use | Companion warmed on `open` and `keepHot`. AX bridge stops after 60 s idle | Small (G1) | **agent-device** on the first snapshot after more than 60 s idle (bridge restart). Same otherwise. |
+| AX fallback | Host-side CoreSimulator accessibility | XCTest | Small | **agent-device**, but only when the bridge refuses a capture. |
+| Basic HID | DTUHID (XPC) or Indigo, chosen at runtime | Indigo through the companion | Small (G8) | **Unknown.** Probably the same. Check on the newest Xcode. |
+| Screenshots | Framebuffer | Framebuffer through the companion | None | **About the same.** Both read the framebuffer on a warm connection. |
+| Host protocol | Length-prefixed JSON and binary frames over stdin/stdout | gRPC over HTTP/2 (TCP loopback or UDS) | None | **About the same.** Both keep one open channel. The protocol cost is small next to the device work. |
+| Control sharing | Not described | `agent` / `human` / `handoff` lease | agent-device ahead in features (2.A open) | **About the same.** The lease check is an in-memory check. |
+| Semantics and portability | One Simulator pane | Selectors, refs, replay, physical devices, Android, remote | agent-device ahead in features | **agent-device may be slightly slower for each step**, because it runs more checks (ref resolution, occlusion and offscreen guards). Not measured. |
+
+**Result.** Where the two systems differ in speed, agent-device is the slower one. The largest difference a person will see is the live display (G2). In an agent loop, the largest differences are text entry (G4) and reads (G3), because those steps still cross the XCTest runner. Screenshots, normal taps, and `click @ref` should be about the same speed as Claude Desktop after PR #1.
 
 ## 4. Gaps and proposed work
 
