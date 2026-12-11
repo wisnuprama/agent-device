@@ -75,8 +75,15 @@ const DEFAULT_PINCH_DURATION_MS = 500;
 /** The budget one unary companion request gets when its caller names none. */
 const DEFAULT_IDB_UNARY_TIMEOUT_MS = 10_000;
 
-/** The budget one HID event stream gets when its caller names none. */
-const DEFAULT_IDB_HID_TIMEOUT_MS = 15_000;
+/**
+ * The budget one HID event stream gets when its caller names none. A tap, a press, a button or a
+ * short gesture answers in well under this, so a stuck companion leaves the request quickly; a
+ * long gesture adds its own duration on top.
+ */
+const DEFAULT_IDB_HID_TIMEOUT_MS = 3_000;
+
+/** How far past a HID event's own duration the stream budget reaches before it gives up. */
+const IDB_HID_DURATION_MARGIN_MS = 2_000;
 
 /** The budget one screenshot capture gets when its caller names none. */
 const DEFAULT_IDB_SCREENSHOT_TIMEOUT_MS = 15_000;
@@ -603,7 +610,7 @@ function hidStreamTimeoutMs(events: readonly IdbHidEvent[]): number {
     else if (event.kind === 'swipe') durationMs += (event.swipe.duration ?? 0) * 1000;
     else if (event.kind === 'pinch') durationMs += (event.pinch.duration ?? 0) * 1000;
   }
-  return Math.max(DEFAULT_IDB_HID_TIMEOUT_MS, Math.ceil(durationMs) + 10_000);
+  return Math.max(DEFAULT_IDB_HID_TIMEOUT_MS, Math.ceil(durationMs) + IDB_HID_DURATION_MARGIN_MS);
 }
 
 /** Whether a typed gRPC failure is the companion refusing the request's arguments. */

@@ -491,7 +491,18 @@ describe('IdbSimulatorClient Homebrew v1.1.8 HID refusals', () => {
 });
 
 describe('IdbSimulatorClient HID stream budget', () => {
-  it('derives a budget above the 15 s default from the events it sends', async () => {
+  it('keeps a tap under the short default budget instead of the old 15 s', async () => {
+    const timeouts: number[] = [];
+    const client = new IdbSimulatorClient(
+      createTimeoutCapturingSession((timeoutMs) => timeouts.push(timeoutMs)),
+    );
+
+    await client.tap(10, 20);
+
+    expect(timeouts[0]).toBe(3_000);
+  });
+
+  it('derives a budget above the 3 s default from the events it sends', async () => {
     const timeouts: number[] = [];
     const client = new IdbSimulatorClient(
       createTimeoutCapturingSession((timeoutMs) => timeouts.push(timeoutMs)),
@@ -500,8 +511,8 @@ describe('IdbSimulatorClient HID stream budget', () => {
     await client.longPress(10, 20, 8_000);
     await client.pressSeries(10, 20, { count: 10, intervalMs: 2_000 });
 
-    expect(timeouts[0]).toBeGreaterThan(15_000);
-    expect(timeouts[1]).toBeGreaterThan(15_000);
+    expect(timeouts[0]).toBe(10_000);
+    expect(timeouts[1]).toBeGreaterThan(18_000);
   });
 
   it('keeps an explicit timeout over the derived one', async () => {
