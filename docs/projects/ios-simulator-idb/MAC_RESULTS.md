@@ -14,24 +14,28 @@
 - **No tool finished the full Shopee task.** `back` and `snapshot` after a breaker trip still need the runner, and the runner times out on Shopee.
 - **Shopeenator today (agent-device 0.21.46) already uses the bridge** for snapshots. It still uses XCTest or `simctl` for every action.
 
-### Best tool per scenario
+### Best method per scenario
 
-Times are medians. agent-device times are whole CLI calls and include about 100 to 150 ms of Node start; Claude Desktop times do not. "Today" means agent-device with the XCTest runner and the AX bridge, as Shopeenator ships it. "Fork" means this branch with the companion.
+The columns are the four methods that can serve an action, not the products. **Claude native helper** is Claude Desktop's persistent `claude-ios-sim` process (HID input, screen capture; per the reverse-engineering notes it also reads AX through the simulator, but it exposes no UI tree tool). **idb_companion** is the companion on this fork branch. **XCTest runner** is the agent-device runner (`xcodebuild`), plus `simctl` for screenshots. **Simulator AX bridge** is agent-device's host AX bridge.
 
-| Scenario | Claude Desktop | agent-device fork (`idb`) | agent-device today (`xctest` + bridge) | Best tool | Why |
-| --- | --- | --- | --- | --- | --- |
-| Screenshot | 145 ms | 209 ms (Settings), 295 ms (Shopee) | 617 ms, 676 ms | Claude Desktop, fork close | Fork is about 90 to 150 ms after the CLI start is removed. Runner and `simctl` are 3 to 4 times slower |
-| Tap | 253 ms (100 ms hold) | 254 ms, **242 ms on Shopee, 0 failures** | 325 ms, **694 ms on Shopee, timeouts** | Fork or Claude Desktop (tie) | Both use HID. The runner waits for the app's main thread |
-| Home button | 203 ms | 249 ms | 602 ms | Claude Desktop, fork close | Both HID |
-| Swipe or scroll | 447 ms | 790 ms (Settings), 1298 ms (Shopee) | 795 ms, 1411 ms | Claude Desktop | Our gesture time and post-gesture wait dominate. Default durations not compared |
-| Type text | **144 ms** (HID keys) | about 1.4 s (runner; no `hidText`) | about 1.4 s | **Claude Desktop** | Needs a companion with `hidText` |
-| Fill (replace a value) | not available | about 2.1 s | about 2.1 s | agent-device (only option) | Claude Desktop has no clear or fill |
-| Back navigation | edge swipe as a gesture (not timed) | runner; plain HID edge swipe does not go back (H7) | runner; times out on Shopee | **Claude Desktop** | We need a new edge-gesture method |
-| Read the UI tree | not available | bridge, 101 ms, 121 nodes | bridge, about 100 ms (Opus check: 97 ms) | **agent-device bridge** | Companion host read is flat (49 to 76 % of our ids); companion `AXBRIDGE` is about 125 ms |
-| Open an app | fails for system apps (tries to install) | 1.8 s | 1.8 s | agent-device | |
-| Real heavy app (Shopee), full task | not tested | 0 of 20 (fails on `back`, `snapshot` via runner) | 0 of 20 (fails on taps and `back`) | none yet | Runner-only steps fail on both |
-| Concurrent reads and taps | not tested | 60 calls, 0 errors (H11.5) | | fork | |
-| First action after open | not measured | no runner start for a taps-only plan (E4) | runner prepared | fork | |
+Times are medians. agent-device times are whole CLI calls and include about 100 to 150 ms of Node start; Claude Desktop times do not. "n/a" means the method does not serve that action.
+
+| Scenario | Claude native helper | idb_companion | XCTest runner | Simulator AX bridge | Best method | Why |
+| --- | --- | --- | --- | --- | --- | --- |
+| Screenshot | 145 ms | 209 ms (Settings), 295 ms (Shopee) | 617 ms, 676 ms (`simctl`) | n/a | **Claude native helper**, idb_companion close | idb_companion is about 90 to 150 ms with the CLI start removed. XCTest and `simctl` are 3 to 4 times slower |
+| Tap | 253 ms (100 ms hold) | 254 ms; **242 ms on Shopee, 0 failures** | 325 ms; **694 ms on Shopee, timeouts** | n/a | **Claude native helper or idb_companion** (tie) | Both send HID. XCTest waits for the app's main thread |
+| Home button | 203 ms | 249 ms | 602 ms | n/a | **Claude native helper**, idb_companion close | Both send HID |
+| Swipe or scroll | 447 ms | 790 ms (Settings), 1298 ms (Shopee) | 795 ms, 1411 ms | n/a | **Claude native helper** | Our gesture time and post-gesture wait dominate. Default durations not compared |
+| Type text | **144 ms** (HID keys) | blocked: companion 1.7.8 has no `hidText` | about 1.4 s | n/a | **Claude native helper** | idb_companion can match it only with a `hidText` build |
+| Fill (replace a value) | n/a (no clear or fill) | n/a | about 2.1 s | n/a | **XCTest runner** (only option today) | Native fill needs HID key combos (H8, not run) |
+| Back navigation | edge swipe as a gesture (not timed) | plain HID edge swipe does not go back (H7, 0 of 11) | times out on Shopee | n/a | **Claude native helper** | Its edge gesture is not a plain HID swipe. We need the same method |
+| Read the UI tree | not exposed | `AXBRIDGE` about 125 ms (595 raw nodes); `AX_CORESIMULATOR` about 70 ms, flat, 49 to 76 % of our ids | 6 to 12 s on Shopee, times out | **101 ms**, 121 nodes, all ids (Opus check: 97 ms) | **Simulator AX bridge** | Keep it on: fix the single-failure breaker |
+| Open an app | fails for system apps (tries to install) | n/a | runner prepared on `open` | n/a | `simctl` launch (agent-device `open`, 1.8 s) | Claude `launch` installs the bundle |
+| Full task on a heavy app (Shopee) | not tested | taps pass; task fails on `back` and `snapshot` (runner) | 0 of 20; fails on taps and `back` | reads pass until the breaker trips | **none yet** | Target: Claude native helper method for input and `back`, AX bridge for reads, no runner |
+| Concurrent reads and taps | not tested | 60 calls with the AX bridge, 0 errors (H11.5) | not tested | same run | **idb_companion + Simulator AX bridge** | No conflict seen |
+| First action after `open` | not measured | no runner start for a taps-only plan (E4) | runner prepared (cold start up to 17.6 s) | n/a | **idb_companion** | Removes the runner start |
+
+**Direction this table points to:** follow the Claude method for input (one persistent native helper: HID taps, keys, gestures, edge `back`, screen capture), keep the Simulator AX bridge for reads, and use the XCTest runner only for what has no native route yet (`fill`, alerts).
 
 ## 1. Environment (rule 5)
 
@@ -115,16 +119,16 @@ Under Bun with the default TCP transport, `auto` fell back to XCTest: tap about 
 
 Source: `agent-device-mac-bench/CLAUDE_DESKTOP_RESULTS.md` (a separate agent run on the same Mac, Claude Desktop 19.9903.0, iPhone 15 Pro, iOS 18.6, Settings). It was measured with timestamps around each tool call, so its numbers do **not** include a CLI start. Ours do (about 100 to 150 ms). Both runs shared the Mac with Shopeenator and with each other, and its B5 has 4 runs and no `open` or UI-tree step. Read the table as indicative.
 
-| Action | Claude Desktop (ms) | agent-device `idb` (ms, CLI wall) | agent-device `xctest` | Read | Best |
+| Action | Claude Desktop (ms) | agent-device `idb` (ms, CLI wall) | agent-device `xctest` | Read | Best method |
 | --- | --- | --- | --- | --- | --- |
-| screenshot, standalone | 145 | 209 | 617 | Not comparable until the CLI start is removed (about 90 ms left) | Claude Desktop, `idb` close |
-| tap (includes its 100 ms hold) | 253 | 254 | 325 | Same on the face; with the offset removed `idb` may be faster. The hold times differ | tie |
-| home | 203 | 249 | 602 | As above | Claude Desktop, `idb` close |
-| swipe | 447 | 790 | 795 | Real gap or a different default gesture time. Not checked | Claude Desktop |
-| text "wifi" | **144** | 2107 (`fill`, runner) | 2070 | **Real gap.** They send HID key events; our companion has no `hidText` | Claude Desktop |
+| screenshot, standalone | 145 | 209 | 617 | Not comparable until the CLI start is removed (about 90 ms left) | Claude native helper, idb_companion close |
+| tap (includes its 100 ms hold) | 253 | 254 | 325 | Same on the face; with the offset removed `idb` may be faster. The hold times differ | Claude native helper or idb_companion (tie) |
+| home | 203 | 249 | 602 | As above | Claude native helper, idb_companion close |
+| swipe | 447 | 790 | 795 | Real gap or a different default gesture time. Not checked | Claude native helper |
+| text "wifi" | **144** | 2107 (`fill`, runner) | 2070 | **Real gap.** They send HID key events; our companion has no `hidText` | Claude native helper |
 | screenshot after an input | 671 (waits for the screen to settle) | 130 (no wait) | 533 | Not the same operation | not comparable |
-| UI tree | none | 66 | 67 | We have it, they do not | agent-device |
-| `fill`, open a system app | none, fails | 2107, 1798 | | We have it, they do not | agent-device |
+| UI tree | none | 66 | 67 | We have it, they do not | Simulator AX bridge |
+| `fill`, open a system app | none, fails | 2107, 1798 | | We have it, they do not | XCTest runner (`fill`), `simctl` (open) |
 
 What their helper is: one persistent native process, `claude-ios-sim` (about 85 MB, started on first `attach`), for HID input, screen share and H.264. Their log calls the touch path "idb", but there is no `idb_companion` process, so the code is linked in. There is no XCTest runner and no `simctl` per input call.
 
