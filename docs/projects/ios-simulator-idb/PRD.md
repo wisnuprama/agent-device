@@ -14,7 +14,7 @@
 | Implementation (Waves 1 to 8) | Done. Merged into PR #1. |
 | Linux verification | Done. 542/542 Vitest tests, 48/48 layering tests, `oxlint`, `oxfmt`, `tsc -b`, `tsdown`. |
 | Independent reviews | Done. DeepSeek V4.1 Flash wire review, Opus 5.5 safety review, three Opus 5.5 audits (architecture, bugs, regressions), Opus 5.5 final review. All P0, P1, and P2 findings are fixed. |
-| macOS host verification | Not started. Follow the checklist in [section 5](#5-acceptance-criteria) and the [Mac host bring-up sequence](./SHOPEENATOR_INTEGRATION.md#4-mac-host-bring-up-verification-sequence). |
+| macOS host verification | Not started. The next agent follows [MAC_FOLLOWUP.md](./MAC_FOLLOWUP.md), which includes the checklist in [section 5](#5-acceptance-criteria) and the [Mac host bring-up sequence](./SHOPEENATOR_INTEGRATION.md#4-mac-host-bring-up-verification-sequence). |
 | Shopeenator integration | Deferred. Follow the [Shopeenator Integration Guide](./SHOPEENATOR_INTEGRATION.md). |
 | Further hot-path work | Analysed, not started. See the [Gap Analysis vs Claude Desktop](./GAP_ANALYSIS.md) (G1 to G8). |
 

@@ -688,3 +688,77 @@ Run these in one session on one arm64 Mac, one Xcode, one booted iPhone Simulato
 8. **Does a second daemon on one Simulator break the one-dispatcher rule?** Yes, today. [SHOPEENATOR_INTEGRATION.md](./SHOPEENATOR_INTEGRATION.md#2c-durable-process-ownership-and-multi-daemon-sharing) owns the fix, and it gates this design.
 9. **Should the router expose a per-channel readiness to the CLI and MCP surfaces?** A `ready` field would let an agent wait instead of retry. It is a public contract change.
 10. **Do we need `accessibility_quiescence` for `--settle`?** It exists on Simulator targets and could replace a tree poll, but it is a companion route that ADR 0038 does not cover.
+
+## 9. Owner direction: minimize XCTest (2026-12-11)
+
+**This section overrides sections 0.1 to 6 where they conflict.** Wisnu set this direction after reading the deep dive.
+
+### 9.1 Why
+
+- Users report that the Simulator becomes unresponsive while agent-device runs. The suspected cause is the XCTest runner: it keeps the app's main thread busy (quiescence waits, event synthesis through `testmanagerd`, XCTest key records) and adds an `xcodebuild` process.
+- Claude Desktop sends input much faster with HID only, and it does not use XCTest for interactions.
+- Goal: XCTest becomes a last resort, not the default fallback. A local Simulator session should run with no runner at all when every operation has a native path.
+
+Note: an AX read (bridge or companion) is also answered on the app's main thread. A native path removes the XCTest overhead, not the cost of the AX read itself. Mac check H1 in [MAC_FOLLOWUP.md](./MAC_FOLLOWUP.md) must confirm that the runner is the cause of the reported freezes.
+
+### 9.2 Use the companion accessibility as the alternate to the bridge
+
+Section 3.3 rejects the companion's `accessibility_info` as a replacement for the bridge. That stays true for the primary tree. But it is a good **single alternate** in place of XCTest:
+
+| Reason | Detail |
+| --- | --- |
+| No XCTest | It reads the AX tree through CoreSimulator on the host (`AX_CORESIMULATOR`) or through idb's own bridge. Claude Desktop has the same pair: an `axbridge` and a `coresimulator` transport. |
+| It can see system surfaces | The bridge refuses system surfaces (`system-surface-host-present`). A host-side read can see SpringBoard alerts and sheets. Verify (H4). |
+| Same companion | It is already running and warm. No new process. |
+| ADR 0038 still holds | It is one alternate source, not a chain. |
+
+Costs, from section 3.3:
+
+1. **Tree contract.** Write one adapter that maps idb's `NESTED` format to the existing producer facts (`snapshot-source/tree.ts`). Register a new producer name, for example `simulator-ax-companion`. The adapter must fill only the facts it can prove. It must not guess `focused` or `selected`.
+2. **Version coupling.** We pin the companion (SHOPEENATOR_INTEGRATION 3.5), so the format moves only when we move the pin. Add an adapter fixture test for each pin.
+3. **ADR change.** ADR 0038 names the XCTest runner as the alternate for local iOS Simulators. Record the new alternate in a fork-prefixed ADR.
+4. **Never use `accessibility_action.tap`.** It is `AXPress`, which ADR 0011 rejects. Act with HID taps only.
+
+### 9.3 XCTest-free routing target
+
+This table replaces section 6.2 for the target design. "Runner" means a last resort that starts lazily, or an `UNSUPPORTED_OPERATION` error in a strict native mode (9.4).
+
+| Operation | Primary | Single alternate | Runner? | Mac check |
+| --- | --- | --- | --- | --- |
+| `snapshot` | Bridge `describe` | Companion `accessibility_info` (adapter) | Only for custom actions | H3, H4 |
+| Alerts, system sheets | Companion AX read + HID tap | — | Last resort | H4 |
+| `screenshot` | Companion | `simctl io screenshot` | No | — |
+| `tap`, `click @ref`, presses, long press | Companion HID | — (error after write; runner only before write if allowed) | Last resort | H2 |
+| Gestures, one contact (linear or sampled) | Companion HID (`DOWN` samples) | — | Last resort | section 7, tests 11 to 14 |
+| Pinch | Companion `HIDPinch` | — | Last resort | — |
+| Rotate, two-finger pan, multi-finger tap, edge swipe | Runner | — | Yes, until H7 | H7 |
+| `scroll` | Companion HID swipe | — | No | — |
+| `findText`, `readTextAtPoint`, `querySelector` | Bridge tree | Companion AX | No | H3 |
+| `keyboardStatus` | Companion AX (host side can see the keyboard) | — | Last resort | H5 |
+| `type` (typeable text) | Bridge focus probe + `HIDText` + bridge read-back | — | Before the first key only | H2, H6 |
+| `type` (CJK, emoji) | `simctl pbcopy` + HID Command-V | — | Last resort | H8, H9 |
+| `fill` | HID tap on field + HID Command-A + Delete + `HIDText` + read-back | — | Before the first key only | H8, H10 |
+| `back` | Find the navigation back button in the AX tree + HID tap | HID edge swipe | Last resort | H7 |
+| `home`, `appSwitcher`, `lockScreen`, `shake`, `setOrientation` | Companion | — | No | — |
+| Snapshot with custom actions, perf capture, physical devices, tvOS | Runner | — | Yes | — |
+
+### 9.4 Two corrections to earlier sections
+
+1. **HID Command-A may be possible.** Section 1.2 says the stream cannot send Command-A, because `SimulatorKeyStroke.swift` has no Command modifier. But the proto `HIDPress` carries a raw `HIDKey` keycode with a `DOWN` or `UP` direction. Left Command is HID usage `0xE3`. So `DOWN 0xE3`, `DOWN a`, `UP a`, `UP 0xE3` may select all, and the same sequence with `v` may paste. Verify (H8).
+2. **ADR 0011's HID Command-A rejection is about mixed sessions.** It says a HID Command-A stops working *after an XCTest key record with a modifier runs*. In a session with no XCTest key records, this cause does not apply. Verify (H10). If H8 and H10 pass, write a fork ADR (fork-prefixed, see [FORK_PATCH_PLAN.md](./FORK_PATCH_PLAN.md)) that allows a native `fill` for local Simulators only.
+
+### 9.5 Backend modes
+
+Keep the change small:
+
+- `auto` (default): native first. Start the runner lazily, only when an operation has no native path. Do not pre-warm the runner on `open` when the companion and the bridge are healthy.
+- `idb`: same as `auto`, but the runner is never started. An operation with no native path returns a typed `UNSUPPORTED_OPERATION` error with a hint. Use this mode to prove that a flow runs with no XCTest.
+- `xctest`: unchanged.
+
+### 9.6 Order of work
+
+1. Mac checks H1 to H10 in [MAC_FOLLOWUP.md](./MAC_FOLLOWUP.md). H1 decides if this direction fixes the reported freezes.
+2. Lazy runner start and the `runner-demand.ts` correction (section 5).
+3. Companion AX adapter as the snapshot alternate, and alerts through companion AX.
+4. Native `type` (section 1.7 stage 2), then native `fill` if H8 and H10 pass.
+5. Sampled one-contact gestures (section 2.5).
