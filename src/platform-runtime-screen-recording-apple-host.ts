@@ -15,7 +15,7 @@ export function createAppleScreenRecordingHost(
     startSimulator: async (device, outputPath, signal) => {
       const { startAppleSimulatorRecording } =
         await import('./platform-runtime-screen-recording-apple-simulator-host.ts');
-      return await startAppleSimulatorRecording(device, outputPath, signal);
+      return await startAppleSimulatorRecording(device, outputPath, signal, host.env);
     },
     physicalDeviceRecorder: async (device) => {
       const { selectApplePhysicalDeviceRecorder } =

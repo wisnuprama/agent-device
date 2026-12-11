@@ -53,6 +53,8 @@ import {
   type AppleRunnerSnapshotResult,
 } from './snapshot-presentation.ts';
 import { iosTargetActivationDisclosure } from '@agent-device/contracts/ios-target-activation';
+import { isLocalIdbEligibleSimulator } from './simulator-native/backend-config.ts';
+import { iosSimulatorNativeInteractor } from './simulator-native/interactor.ts';
 
 const SNAPSHOT_RESPONSE_REASONS = {
   // The runner answered an observe-only snapshot request without an observe-only snapshot.
@@ -321,7 +323,13 @@ export function createAppleInteractor(
   };
   const served =
     appBackend === 'native' ? macOsNativeAppInteractor(interactor, runnerContext, env) : interactor;
-  if (!runnerProvider) return served;
+  // An injected runner transport drives a simulator this host does not own, so only a local
+  // simulator reaches the bundled companion. Every other device keeps `served` itself.
+  const accelerated =
+    !runnerProvider && isLocalIdbEligibleSimulator(device)
+      ? iosSimulatorNativeInteractor(served, device, runnerContext, env)
+      : served;
+  if (!runnerProvider) return accelerated;
   return withInjectedAppleRunnerTransport(
     device,
     runnerContext,

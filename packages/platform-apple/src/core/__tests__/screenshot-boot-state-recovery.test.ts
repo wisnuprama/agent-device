@@ -92,6 +92,12 @@ async function probeRecovery(
     skipIosSimulatorBootCheck?: boolean;
     /** The fallback decision the flow makes after recovery; the production one is the timeout reason. */
     shouldFallbackToRunner?: (error: unknown) => boolean;
+    /**
+     * The simulator backend the capture runs under. The flow never reads the backend from the
+     * operator's shell, so the outcome does not depend on how the test process was started; the
+     * default `xctest` keeps the native companion out of the boot recovery under test.
+     */
+    backend?: 'auto' | 'xctest';
   } = {},
 ): Promise<RecoveryProbe> {
   const boot = vi.mocked(ensureBootedSimulator);
@@ -106,7 +112,7 @@ async function probeRecovery(
     (call) => options.state?.(call) ?? commandStdout(''),
     async (executor) => {
       const error = await captureSimulatorScreenshotWithFallback(device, '/tmp/out.png', {
-        env: process.env,
+        env: { ...process.env, AGENT_DEVICE_IOS_SIMULATOR_BACKEND: options.backend ?? 'xctest' },
         skipIosSimulatorBootCheck: options.skipIosSimulatorBootCheck ?? true,
         runnerOptions: options.signal ? { signal: options.signal } : undefined,
         deps: {
@@ -351,24 +357,28 @@ test('the five-second recovery probe stays below the capture budget', async () =
   );
 });
 
-test('an already canceled request never reaches the probe', async () => {
-  const device = simulator('sim-recover-canceled');
-  // The cancellation a request carries is the typed one the capture route raises it with.
-  const cancellation = createRequestCanceledError({ cmd: 'xcrun' });
-  const abortController = new AbortController();
-  abortController.abort(cancellation);
+test.each(['auto', 'xctest'] as const)(
+  'an already canceled request never reaches the probe under %s',
+  async (backend) => {
+    const device = simulator(`sim-recover-canceled-${backend}`);
+    // The cancellation a request carries is the typed one the capture route raises it with.
+    const cancellation = createRequestCanceledError({ cmd: 'xcrun' });
+    const abortController = new AbortController();
+    abortController.abort(cancellation);
 
-  const probe = await probeRecovery(device, {
-    signal: abortController.signal,
-    state: () => listingFor(device.id, 'Shutdown'),
-  });
+    const probe = await probeRecovery(device, {
+      backend,
+      signal: abortController.signal,
+      state: () => listingFor(device.id, 'Shutdown'),
+    });
 
-  assert.equal(probe.stateReads.length, 0, 'a canceled request must not query the device');
-  assert.equal(probe.boots, 0);
-  assert.equal(probe.captureAttempts, 1);
-  assert.equal(probe.runnerCaptures, 0);
-  assert.equal(probe.error, cancellation, 'the cancellation stays the reported failure');
-});
+    assert.equal(probe.stateReads.length, 0, 'a canceled request must not query the device');
+    assert.equal(probe.boots, 0);
+    assert.equal(probe.captureAttempts, 0);
+    assert.equal(probe.runnerCaptures, 0);
+    assert.equal(probe.error, cancellation, 'the cancellation stays the reported failure');
+  },
+);
 
 test('a cancellation that arrives with the capture failure is not treated as an unknown state', async () => {
   const device = simulator('sim-recover-canceled-error');
