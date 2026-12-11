@@ -5,6 +5,18 @@
 **Branch analyzed:** `perf/ios-simulator-control` at `9b09b7c34` (fork PR #1), merge-base with `main` `fb315197c`  
 **Related:** [PRD.md](./PRD.md) | [TECH_DESIGN.md](./TECH_DESIGN.md) | [GAP_ANALYSIS.md](./GAP_ANALYSIS.md) | [SHOPEENATOR_INTEGRATION.md](./SHOPEENATOR_INTEGRATION.md)
 
+## 0. Owner Decisions (2026-12-11)
+
+Wisnu made these decisions after reading this analysis. They override the recommendations below where they conflict.
+
+1. **No upstream submission.** This is an internal project for our own use. Do not open issues or PRs in `callstack/agent-device`. Options A and B and Phase 2 (Section 5.2) are cancelled.
+2. **Fork ADRs use a prefix.** Fork-owned ADRs keep living with the ADRs, but their file names and titles use a fork prefix, so a reader knows at once that the decision is ours and the number never collides with upstream. Adjust the ADR guideline (README and the citation guard) to accept the prefix.
+3. **Use the layering only where it is doable and reasonable.** Prefer the thin seam layer (Option C). Where a clean seam is not reasonable, an inline edit without a hook is acceptable.
+4. **Make fork code easy to find during a merge.** Every fork-owned file and every fork edit inside an upstream file must be clearly marked as ours, so a person who resolves a conflict can see at once what to keep.
+5. **Do not overengineer.** No plugin system, no external package, no new abstraction only for the fork. Choose the smallest change that keeps the merge cost low.
+
+The implementation plan for these decisions is in [FORK_PATCH_PLAN.md](./FORK_PATCH_PLAN.md).
+
 ## 1. Summary
 
 **Verdict.** The patch is easy to maintain today. It will become expensive at the next upstream release, and every future item in `GAP_ANALYSIS.md` adds more cost.
@@ -23,9 +35,9 @@ The facts:
 **Recommendation.** Do two things:
 
 1. Now: cut the fork patch to a thin seam layer (Option C). This moves logic out of hot upstream files, drops three no-op edits, and moves the ADR out of the upstream number range. The goal is 7 upstream files and about 30 edited lines.
-2. Next: propose a small "iOS Simulator accelerator port" to upstream, in the same shape as the 0.22 macOS leaf port (Option B). If upstream accepts it, the fork patch becomes 0 to 1 upstream lines plus fork-owned files.
+2. ~~Next: propose a small "iOS Simulator accelerator port" to upstream (Option B).~~ **Cancelled by owner decision 1 (Section 0).**
 
-Do not try to upstream the full accelerator first (Option A). It is 15,000 lines with a vendored Meta binary and a new transport. The acceptance is not known.
+Option A is also cancelled by owner decision 1. The text below is kept as analysis. Do not try to upstream the full accelerator first (Option A). It is 15,000 lines with a vendored Meta binary and a new transport. The acceptance is not known.
 
 ## 2. Patch Inventory
 
@@ -109,6 +121,8 @@ Conclusion: no current upstream extension point covers all six fork seams (inter
 
 ### Option B (rank 1, long term): Upstream a small accelerator port, keep the accelerator in the fork
 
+**Cancelled by owner decision 1 (Section 0).** The analysis below is kept for reference only.
+
 **What.** Propose one upstream contract, for example `@agent-device/contracts/apple-simulator-accelerator`, and one port in `platform-apple`, in the shape of `macos-leaf.ts`. The port has these calls. Names are examples.
 
 | Port call | Replaces fork edit in |
@@ -131,6 +145,8 @@ Upstream calls the port only when a binding exists. With no binding, upstream be
 
 ### Option C (rank 2, do now): Thin seam layer in the fork
 
+The owner chose this option (decision 3). [FORK_PATCH_PLAN.md](./FORK_PATCH_PLAN.md) replaces the table below where they differ. Two rows are superseded: the ADR row (decision 2 keeps the ADR in `docs/adr/` with a `FORK-` prefix) and the `./simulator` re-export row (the plan re-exports only 2 named warm calls).
+
 **What.** Keep the code in `packages/platform-apple/src/simulator-native/`. Move logic out of upstream files. Make each upstream edit one call to a fork-owned module. Keep the seams in one commit.
 
 | Change | Effect |
@@ -152,6 +168,8 @@ Upstream calls the port only when a binding exists. With no binding, upstream be
 
 ### Option A (rank 3): Upstream the full accelerator
 
+**Cancelled by owner decision 1 (Section 0).**
+
 - **What.** Contribute all of PR #1 to `callstack/agent-device`.
 - **Upstream files touched in the fork after this:** 0.
 - **Effort:** Large. 15,026 lines, a new ADR, a vendored Meta binary and its license notice (`THIRD_PARTY_NOTICES.md`), notarization steps, and macOS device verification (`docs/agents/device-verification.md`).
@@ -160,6 +178,8 @@ Upstream calls the port only when a binding exists. With no binding, upstream be
 
 ### Option D (rank 4): Separate npm package outside the repository
 
+**Cancelled by owner decisions 1 and 5 (Section 0).** It needs Option B, and it is an external package.
+
 - **What.** Publish `@<scope>/agent-device-idb` from its own repository.
 - **Blocker:** The workspace packages the code imports (`@agent-device/kernel`, `@agent-device/host-kit`, `@agent-device/contracts`, `@agent-device/gestures`, `@agent-device/platform-apple`) are all `"private": true`. They are bundled into `agent-device` and are not on npm. The public `agent-device` exports do not include them. The package must copy those helpers, and it still needs an upstream hook to plug in.
 - **Use:** Only after Option B exists, and only if a second consumer needs the accelerator without the fork.
@@ -167,7 +187,7 @@ Upstream calls the port only when a binding exists. With no binding, upstream be
 ### Option E (rank 5): Keep the patch as is and merge upstream into the fork branch
 
 - **Effort per sync:** 3 conflicts and 105 lines at 0.22.0. It grows with each item in `GAP_ANALYSIS.md`. G3 needs `snapshot-route.ts` (23 commits in 3 months), and G7 needs `runner-demand.ts` (15 commits in 3 months).
-- **Risk:** Merge commits mix fork and upstream history. That makes later upstreaming (Option A or B) harder.
+- **Risk:** Merge commits mix fork and upstream history. (The later-upstreaming concern no longer applies: Options A and B are cancelled.)
 
 ### 4.1 Comparison
 
@@ -181,7 +201,7 @@ Upstream calls the port only when a binding exists. With no binding, upstream be
 
 ## 5. Recommendation and Migration Plan
 
-Do Option C now. Start Option B at the same time. Keep Option A as a later choice after Mac measurements.
+**Superseded by owner decisions (Section 0).** Follow [FORK_PATCH_PLAN.md](./FORK_PATCH_PLAN.md) Section 5. Do Option C only. Options A and B are cancelled. The text below is kept as analysis.
 
 ### 5.1 Phase 1: Thin seam layer (Option C)
 
@@ -196,6 +216,8 @@ Do Option C now. Start Option B at the same time. Keep Option A as a later choic
 
 ### 5.2 Phase 2: Upstream port (Option B)
 
+**Cancelled by owner decision 1 (Section 0).** Do not open issues or PRs in `callstack/agent-device`.
+
 1. Open an issue in `callstack/agent-device`. Write it as an implementation contract: purpose, required behavior, completion conditions, and the API shape from Option B.
 2. Get a `Decision:` comment from a maintainer before you write the PR.
 3. If the maintainer approves, open a PR with the contract, the port, an "unbound port changes nothing" test, and an ADR. Follow `docs/agents/pull-requests.md`.
@@ -208,9 +230,11 @@ For each item in `GAP_ANALYSIS.md` (G1 to G8):
 
 1. Put new logic in `simulator-native/`.
 2. If it needs a new upstream call site, add one line that calls a fork module. Add it to commit 2.
-3. If it needs more than one call site, add a port call first (Option B). Do not weave logic into `snapshot-route.ts` or `runner-demand.ts`.
+3. ~~If it needs more than one call site, add a port call first (Option B).~~ Cancelled. Use the rule in [FORK_PATCH_PLAN.md](./FORK_PATCH_PLAN.md) Section 5.4. Do not weave logic into `snapshot-route.ts` or `runner-demand.ts`.
 
 ## 6. Sync Playbook
+
+**Superseded.** Use [FORK_PATCH_PLAN.md](./FORK_PATCH_PLAN.md) Section 6 (playbook) and Section 7 (gates). The text below is kept as analysis.
 
 ### 6.1 Cadence
 
@@ -282,8 +306,8 @@ After Option C, all three conflicts go away, because those three edits are remov
 ## 7. Open Questions
 
 1. Which shape does Shopeenator use today: the sidecar binary or the embedded Bun import? No Shopeenator checkout is on this machine. **Not verified.** The answer decides if the import path change in Option C matters.
-2. Will upstream maintainers accept an accelerator port (Option B)? **Not verified.** Ask in an issue first.
-3. When will callstack/agent-device#5509 merge into `main`? It was open on 2026-12-11.
+2. ~~Will upstream maintainers accept an accelerator port (Option B)?~~ Cancelled by owner decision 1.
+3. ~~When will callstack/agent-device#5509 merge into `main`?~~ Answered: upstream released `v0.22.0` (`2978c592c`) on 2026-12-10.
 4. Does the new `open` snapshot from #5505 and #5507 need to record a fresh observation for the human handoff? **Not verified.**
 5. Does keep-hot need its own companion warm if `open` already warms? If not, drop row 12 too.
 6. Does `pnpm check:layering` accept the facade calls through `@agent-device/platform-apple/simulator`? **Not verified.**
