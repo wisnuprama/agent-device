@@ -169,7 +169,7 @@ Replace `v0.22.0` with the upstream tag that the fork branch sits on.
 | --- | --- | --- | --- | --- | --- | --- |
 | 1 | `docs/adr/README.md` | +1 | 40 | Inline with markers (moved) | +12 | Owner decision 2 needs a README rule. A block at the end of the file does not touch the table rows that upstream appends. |
 | 2 | `packages/platform-apple/package.json` | +4 | 8 | Revert | 0 | JSON cannot carry a marker. Keep-hot reaches the fork through the existing `./simulator` subpath (row 18). |
-| 3 | `packages/platform-apple/src/core/__tests__/screenshot-boot-state-recovery.test.ts` | +28 / -18 | 2 | Inline with markers (smaller) | +1 / -1 | Pin `AGENT_DEVICE_IOS_SIMULATOR_BACKEND: 'xctest'` in `probeRecovery` only. Move the `auto` cancel case to the fork test `simulator-native/screenshot-idb.test.ts`. See note A. |
+| 3 | `packages/platform-apple/src/core/__tests__/screenshot-boot-state-recovery.test.ts` | +28 / -18 | 2 | Inline with markers (owner refused note A) | +28 / -18 | Keep the current test edit unchanged inside one `FORK(idb)` fence. The cancel check stays before the backend check. See note A. |
 | 4 | `packages/platform-apple/src/core/screenshot.ts` | +132 / -3 | 19 | Seam: move logic to fork file | about +16 | Move `captureSimulatorScreenshotWithIdb`, `canceledCaptureError`, `emptyIdbScreenshotError` and the two `AUTO_IDB_*` budgets to `simulator-native/screenshot-idb.ts`. Keep 1 import, the optional `captureWithIdb?: typeof captureSimulatorScreenshotWithIdb` deps field, 1 default deps entry and the 12-line branch in `captureWithFallback`. The original import lists stay unchanged. |
 | 5 | `packages/platform-apple/src/interactor.ts` | +9 / -1 | 42 | Seam | +2 / -1 | Add `withLocalSimulatorAccelerator(served, device, runnerContext, env)` to `simulator-native/interactor.ts`. It holds the `isLocalIdbEligibleSimulator` check. The upstream edit is 1 import and 1 replaced line: `if (!runnerProvider) return withLocalSimulatorAccelerator(served, device, runnerContext, env);`. |
 | 6 | `packages/platform-apple/src/lifecycle.ts` | +36 / -14 | 12 | Seam, plus a small inline type edit | about +5 / -1 | Move `warmSimulatorNativeCompanionInBackground` to `simulator-native/warm.ts` with the signature `(env, device)`. Keep `Partial<Pick<PlatformRuntimeHost, 'hostEnvironment'>>` on `AppleLifecycleHost`. On `AppleLifecycleServices`, add one optional field `hostEnvironment?: PlatformRuntimeHost['hostEnvironment'];` inside the existing object type, so the formatter does not re-indent 14 lines. Keep 1 import and the 1 call after `dispatchAppleOpen`. See note B. |
@@ -206,7 +206,9 @@ Replace `v0.22.0` with the upstream tag that the fork branch sits on.
 
 ### 4.4 Notes
 
-**Note A (screenshot cancel order).** Today `captureSimulatorScreenshotWithIdb` throws a canceled request before it reads the backend. So under `xctest` the `simctl` capture never starts, and the upstream test expects 1 capture attempt. The plan moves the cancel check after the `xctest` and eligibility returns. Then `xctest` behaves exactly like upstream, and the upstream test passes with only the backend pin. Under `auto` and `idb`, a canceled request still throws before any capture. This is a small behavior change for `xctest` only. The owner must accept it. If the owner refuses it, keep the current test edit (+28 / -18) inside one fence.
+**Note A (screenshot cancel order).** Today `captureSimulatorScreenshotWithIdb` throws a canceled request before it reads the backend. So under `xctest` the `simctl` capture never starts, and the upstream test expects 1 capture attempt. The plan moves the cancel check after the `xctest` and eligibility returns. Then `xctest` behaves exactly like upstream, and the upstream test passes with only the backend pin. Under `auto` and `idb`, a canceled request still throws before any capture. This is a small behavior change for `xctest` only. If the owner refuses it, keep the current test edit (+28 / -18) inside one fence.
+
+**Decision (2026-12-11): Wisnu refused note A.** Keep the current order: a pre-canceled request throws before any capture under every backend, `xctest` included. Do not move the cancel check. Keep the current test edit (+28 / -18) in `screenshot-boot-state-recovery.test.ts` inside one `FORK(idb)` fence. Do not move the `auto` cancel case to the fork test.
 
 **Note B (why lifecycle keeps the host environment).** A forwarded provider runner (`runner-runtime.ts`) also binds the lifecycle. Its simulator is not on this host, but `isLocalIdbEligibleSimulator` still answers `true`. The presence of `hostEnvironment` is the only signal that the simulator is local. A warm against a remote UDID fails and leaves a failed-start cooldown. So the open warm must not use the held environment from note C.
 
@@ -235,7 +237,7 @@ Commit 4 stays alone. At each sync, drop it, rebase, and make it again.
 
 ### 5.3 Steps for the implementation agent
 
-1. Ask the owner about note A and note D. Use the default (accept A, drop the subpath) if the owner does not answer.
+1. Ask the owner about note D. Use the default (drop the subpath) if the owner does not answer. Note A is decided: refused (keep the current order and test edit).
 2. Fetch upstream by URL. Do not add a remote:
    `git fetch --no-tags https://github.com/callstack/agent-device.git refs/tags/v0.22.0:refs/tags/v0.22.0 main:refs/remotes/callstack/main`.
 3. Make a new worktree and branch: `git worktree add -b fork/idb-accelerator <path> v0.22.0`. Do not touch `perf/ios-simulator-control`.
@@ -243,7 +245,7 @@ Commit 4 stays alone. At each sync, drop it, rebase, and make it again.
 5. Rename the ADR: `git mv docs/adr/0042-ios-simulator-idb-companion.md docs/adr/FORK-0001-ios-simulator-idb-companion.md`. Change its title to `# FORK-0001: …`.
 6. Make the 4 new fork files from Section 4.3. Move the code out of the old versions of `core/screenshot.ts`, `runtime.ts`, `runtime-snapshot.ts` and `lifecycle.ts` (read them with `git show perf/ios-simulator-control:<path>`). Add the held environment to `runtime-hold.ts`. Add `withLocalSimulatorAccelerator` to `simulator-native/interactor.ts`.
 7. Change the "(ADR 0042)" comments and the doc links from Section 2.4.
-8. Change the import in `simulator-native/screenshot-idb.test.ts` from `../core/screenshot.ts` to `./screenshot-idb.ts` for `captureSimulatorScreenshotWithIdb`. Add the `auto` cancel case from note A.
+8. Change the import in `simulator-native/screenshot-idb.test.ts` from `../core/screenshot.ts` to `./screenshot-idb.ts` for `captureSimulatorScreenshotWithIdb`. Do not add a cancel case: note A was refused, so the case stays in the upstream test inside the fence.
 9. Add the header line from Section 3.1 to each fork-owned file.
 10. Run the gates for commit 1 (Section 7). Stage the new files before `pnpm check:layering`, because it reads only tracked files. Commit.
 11. Make the guard and README change from Sections 2.2 and 2.3. Run the gates for commit 2. Commit.
@@ -365,12 +367,12 @@ Run all gates in Section 7.2. Run the macOS smoke before you make a `vX.Y.Z-idb.
 3. **Module state in the bundle.** `runtime-hold.ts` is loaded from `runtime.ts` and through `@agent-device/platform-apple/simulator`. The two paths must share one module instance in the `tsdown` output. Today `simulator-native/index.ts` already has this shape and works, but check the bundle once. **Not verified.**
 4. **Formatter and fences.** `oxfmt` does not sort imports (`.oxfmtrc.json`), so fences around imports stay. A fence inside a method chain (rows 12 and 19) is a comment line. **Not verified** that `oxfmt` keeps it in place.
 5. **Layering of the new re-export.** `pnpm check:layering` must accept 2 new names on `@agent-device/platform-apple/simulator`. No exact-export pin for this facade was found. **Not verified.**
-6. **Note A behavior change.** A pre-canceled request under `xctest` reaches the `simctl` capture again, as in upstream. The owner must accept this.
+6. **Note A (refused).** The fork keeps its cancel order, so the upstream test `screenshot-boot-state-recovery.test.ts` stays edited (+28 / -18) inside one fence. Expect a conflict there when upstream changes that test.
 7. **Semantic merge risk from `v0.22.0`.** #5505 and #5507 add a snapshot during `open`. The fork records a fresh observation for the human handoff only in `runtime-snapshot.ts`. Check that the new `open` snapshot also counts. **Not verified.** This risk exists with or without this plan.
 
 ### 8.2 Open questions
 
 1. Does Shopeenator use the sidecar binary or the embedded Bun import (note D)? No Shopeenator checkout is on this machine.
-2. Does the owner accept note A?
+2. ~~Does the owner accept note A?~~ Decided 2026-12-11: refused.
 3. Does keep-hot need its own companion warm if `open` already warms? If not, revert row 12 and row 18 too. Then 9 upstream files remain.
 4. Must the fork PR #1 be replaced, or must a new fork PR be opened (step 17)?
