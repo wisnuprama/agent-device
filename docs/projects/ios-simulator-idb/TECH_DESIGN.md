@@ -84,7 +84,7 @@ Pinned to Meta `facebook/idb` (`main`, 2026):
 | --- | --- | --- |
 | `screenshot` | `/idb.CompanionService/screenshot` (PNG written to `outPath`) when `screenMask === undefined` | `screenMask: 'black'`, unavailable companion, or any companion capture error -> `simctl io screenshot` -> XCTest runner |
 | `tap` | `HIDPress(touch, DOWN)` + `HIDDelay(0.05)` + `HIDPress(touch, UP)` on a non-foldable simulator | Only when `dispatched === 'no'` (unavailable / pre-write failure). A foldable simulator stays on XCTest for pointer routing. |
-| `focus` | Stays on the XCTest runner | N/A. The companion tap cannot produce the runner's focused-text-input witness, so `tap` then `type` would lose parity. |
+| `focus` | Stays on the XCTest runner | N/A. The companion tap cannot produce the runner's focused-text-input witness; `type` confirms focus from the bridge tree instead, and `fill` still needs the runner's witness. |
 | `pressPoint` (doubleTap / series / holdMs) | Single HID stream with exact hold and 50 ms series gap (or `intervalMs`) | Only when `dispatched === 'no'` |
 | `longPress` | `HIDPress(touch, DOWN)` + `HIDDelay(durationMs/1000)` + `HIDPress(touch, UP)` | Only when `dispatched === 'no'` |
 | `performGesture` (single-pointer) | `HIDSwipe` (linear) or timed `HIDPress` sequence | Only when `dispatched === 'no'` |
@@ -94,7 +94,8 @@ Pinned to Meta `facebook/idb` (`main`, 2026):
 | `shake` | `HIDShake` | Only when `dispatched === 'no'` |
 | `setOrientation` | `/idb.CompanionService/set_orientation` (`confirm: true`); accepts `APPLIED`, `UNOBSERVABLE`, and `UNSPECIFIED` as a non-refusal answer | Foldable simulator keeps fold-helper; errors with `dispatched === 'no'` fall back |
 | `record` | Stays on `simctl io <udid> recordVideo` in PR #1 | N/A. The native `recording.ts` controller stays ready on the facade; the durable identity seam is defined in [SHOPEENATOR_INTEGRATION.md](./SHOPEENATOR_INTEGRATION.md#2d-native-recording-needs-a-durable-identity-seam). |
-| `type` / `fill`, alerts, `tapElementSelector`, `findText`, `scroll` | Stays on XCTest runner (preserves `TextEntryFocusNotConfirmed`, `textEntryRoute`, live keyboard occlusion, and semantic field clearing; `IdbSimulatorClient.typeText` remains available for direct callers) | N/A |
+| `type` (printable ASCII, no delay) | Bridge focus probe, then `HIDText`, then a bridge read-back of the field | Before the first key only: no single focused non-secure field, text outside printable ASCII, a delay, a foldable, or an old companion without `hidText` stays on the runner. After a key is sent, a failed read-back raises `idb_text_entry_unverified` (`dispatched: 'unknown'`) and is never replayed. |
+| `fill`, alerts, `findText`, `scroll` | Stays on XCTest runner (preserves `TextEntryFocusNotConfirmed`, semantic field clearing, and live keyboard occlusion; `tapElementSelector` resolves to the same native coordinate press) | N/A |
 | Physical iOS, tvOS, visionOS, watchOS, macOS | Bypassed (`isLocalIdbEligibleSimulator === false`) | Existing paths untouched |
 
 **Foldable pointer routing (Wave 7):** On a foldable simulator, every coordinate pointer mutation stays on the XCTest path. This covers `tap`, `doubleTap`, `pressPoint`, `longPress`, and `performGesture`, including pinch. `setOrientation` also stays on the fold helper. The companion `hinge` event is not used for pointer input.
@@ -133,7 +134,9 @@ Wave 7 keeps the Wave 5 behavior and adds these rules. The full integration guid
 | TCP transport | The companion must prove a loopback bind (`grpc_bind_addresses` = `127.0.0.1` or `::1`). Under `auto`, an unverified endpoint falls back to XCTest; an explicit `idb` fails typed. |
 | Degradation | Under `auto`, three consecutive companion failures of one operation family (`hid`, `screenshot`, `orientation`) on one simulator trip a breaker for that family. Later calls route that family to XCTest or `simctl` until the pool restarts. A success resets the count. |
 | Recording | `startAppleRecording` keeps the `simctl` host recorder (`simctl io <udid> recordVideo`) in PR #1. The runtime requires `markers` (`ownedProcesses` + crash recovery), and a shared companion PID would make recovery kill the pool. The native `recording.ts` controller stays on the facade. |
-| Focus | `focus` stays on the XCTest runner. The companion tap cannot produce the text-entry witness, so `tap` then `type` keeps the same behavior on both backends. |
+| Focus | `focus` stays on the XCTest runner. `type` confirms focus from the bridge tree instead: one focused, non-secure text field and printable ASCII, then `HIDText` and a read-back. `fill` keeps the runner's tap witness and clearing. |
+| HID budget | A tap, press, or button stream gets a 3 s budget. A long gesture adds its own duration plus 2 s. The old 15 s budget hid a stuck companion. |
+| Runner prewarm | A local Simulator `open` reads the plan. When a companion executable exists, a plan of only `simulator` and `native` operations prepares no runner (`timing.runnerDemand === 'none'`, and a speculative runner is released). A runner operation, or any plan without a companion, keeps the prewarm. |
 | Foldables | Pointer routing on a foldable simulator stays on XCTest. The fold helper owns orientation and the hinge. |
 | Orientation | `setOrientation` accepts `APPLIED`, `UNOBSERVABLE`, and `UNSPECIFIED` (`IDB_POSTURE_CONFIRMATIONS`). Only a refusal or a transport failure raises an error. |
 | Bundle layout | Native code lives in `Contents/Helpers/idb_companion` and `Contents/Frameworks/*.framework`. Never put a Mach-O file under `Contents/Resources`. The helper needs `com.apple.security.cs.disable-library-validation`. |

@@ -16,7 +16,7 @@
 | Independent reviews | Done. DeepSeek V4.1 Flash wire review, Opus 5.5 safety review, three Opus 5.5 audits (architecture, bugs, regressions), Opus 5.5 final review. All P0, P1, and P2 findings are fixed. |
 | macOS host verification | Not started. The next agent follows [MAC_FOLLOWUP.md](./MAC_FOLLOWUP.md), which includes the checklist in [section 5](#5-acceptance-criteria) and the [Mac host bring-up sequence](./SHOPEENATOR_INTEGRATION.md#4-mac-host-bring-up-verification-sequence). |
 | Shopeenator integration | Deferred. Follow the [Shopeenator Integration Guide](./SHOPEENATOR_INTEGRATION.md). |
-| Further hot-path work | Analysed, not started. See the [Gap Analysis vs Claude Desktop](./GAP_ANALYSIS.md) (G1 to G8). |
+| Further hot-path work | Partly started on 2026-12-11: runner demand follows the companion, the HID budget is 3 s, and `type` has a confirmed native path with a read-back. The Mac checks in [MAC_FOLLOWUP.md](./MAC_FOLLOWUP.md) come first. See the [Gap Analysis vs Claude Desktop](./GAP_ANALYSIS.md) (G1 to G8). |
 
 **Goals that are only partly done (deferred to Shopeenator integration):**
 

@@ -107,6 +107,10 @@ From [GAP_DEEP_DIVE.md section 7](./GAP_DEEP_DIVE.md#7-consolidated-mac-verifica
 | D2 | Native `fill` (H8 path) into a field with a formatter or max length: the app formats or refuses as with a real keyboard |
 | D3 | Autocorrect and predictive text: the final value equals the input |
 | D4 | A secure field: the route stays on the runner, or returns a typed refusal in `idb` strict mode |
+| D5 | The implemented native `type` route (branch, 2026-12-11): with one focused ASCII field, no runner process starts and the text lands. Measure warm p50 and p95 against the runner path. |
+| D6 | Read-back behavior: autocorrect that changes the text, a max length that refuses it, and a field that loses focus fail with `idb_text_entry_unverified` and `dispatched: 'unknown'`. Confirm the text is not typed twice and no runner fallback runs. |
+| D7 | Non-ASCII, emoji, newline, and `delay-ms` entries stay on the runner and produce exactly one copy of the text. |
+| D8 | The 3 s HID budget: a tap under a loaded host still succeeds. Record p99, and confirm that a hung companion returns in about 3 s rather than 15 s. |
 
 ### Phase E. Gestures, refs, processes, warm-up
 
@@ -119,6 +123,7 @@ Add these:
 | E1 | The AX bridge restart cost after 60 s idle (sizes G1) |
 | E2 | Resident memory of the companion, the bridge, and the runner on one idle Simulator |
 | E3 | Tap reliability on the newest Xcode with the companion's Indigo HID (G8): 100 taps, count misses |
+| E4 | Runner demand: `open` with a plan of `snapshot`, `tap`, and `type` must report `runnerDemand: 'none'` and start no `xcodebuild`. The same plan with `AGENT_DEVICE_IOS_SIMULATOR_BACKEND=xctest`, or with no companion, must report `required` and prepare the runner. |
 
 ### Phase F. User-installed companion and setup check
 

@@ -751,7 +751,7 @@ This table replaces section 6.2 for the target design. "Runner" means a last res
 
 Keep the change small:
 
-- `auto` (default): native first. Start the runner lazily, only when an operation has no native path. Do not pre-warm the runner on `open` when the companion and the bridge are healthy.
+- `auto` (default): native first. Start the runner lazily, only when an operation has no native path. Do not pre-warm the runner on `open` when the companion and the bridge are healthy. `runner-demand.ts` now does this for a known plan (section 9.7); the companion AX adapter and the remaining native paths are still needed before every flow can avoid the runner.
 - `idb`: same as `auto`, but the runner is never started. An operation with no native path returns a typed `UNSUPPORTED_OPERATION` error with a hint. Use this mode to prove that a flow runs with no XCTest.
 - `xctest`: unchanged.
 
@@ -762,3 +762,13 @@ Keep the change small:
 3. Companion AX adapter as the snapshot alternate, and alerts through companion AX.
 4. Native `type` (section 1.7 stage 2), then native `fill` if H8 and H10 pass.
 5. Sampled one-contact gestures (section 2.5).
+
+### 9.7 Implemented on 2026-12-11 (before the Mac checks)
+
+Three items from this section exist in the branch. The Mac checks below still decide whether the behavior is correct on a real Simulator.
+
+| Item | Where | Behavior |
+| --- | --- | --- |
+| Runner demand follows the companion | `packages/platform-apple/src/runner-demand.ts`, `open-policy.ts`, `lifecycle.ts` | A plan of `tap`, ref tap, long press, `type`, home, rotate, app switcher, lock, or unlock keeps no runner when the companion executable exists. A runner operation, a `fill`, a focus tap, an alert, or any plan without a companion still prepares it. |
+| Short HID budget | `packages/platform-apple/src/simulator-native/idb-client.ts` | Tap, press, and button streams get 3 s; a long gesture gets its duration plus 2 s. |
+| Native `type` | `packages/platform-apple/src/simulator-native/interactor.ts` | One focused, non-secure text field in the bridge tree, printable ASCII, no delay, not a foldable. Then `HIDText` and a read-back; a mismatch raises `idb_text_entry_unverified` and is not replayed. `fill`, `focus`, CJK, emoji, secure fields, and old companions stay on the runner. |
