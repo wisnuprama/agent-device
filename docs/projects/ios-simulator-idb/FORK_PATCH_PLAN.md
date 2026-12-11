@@ -1,6 +1,6 @@
 # Fork Patch Plan: Restructure the `idb_companion` Accelerator for Low Merge Cost
 
-**Status:** Plan, not implemented.  
+**Status:** Plan, not implemented. On hold: do not start any code change until Wisnu says so.  
 **Last Updated:** 2026-12-11  
 **Branch analyzed:** `perf/ios-simulator-control` at `78c194718`, fork `main` at `fb315197c`  
 **Upstream checked:** tag `v0.22.0` (`2978c592c`, released 2026-12-10) and upstream `main` (`9f854ac08`)  
