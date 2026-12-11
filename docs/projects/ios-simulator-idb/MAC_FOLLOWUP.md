@@ -77,6 +77,26 @@ These decide [GAP_DEEP_DIVE.md section 9](./GAP_DEEP_DIVE.md#9-owner-direction-m
 | H9 | `xcrun simctl pbcopy <udid>` sets the Simulator clipboard on the current Xcode | Copy, then paste with H8 | Native CJK and emoji `type` |
 | H10 | In a session with no XCTest key records, HID Command-A keeps working in apps launched later (the ADR 0011 rejection does not apply) | Boot clean, never start the runner, launch two apps, run H8 in each | Native `fill` (needs a fork ADR) |
 
+### Phase C2. Host-side CoreSimulator AX read (H11)
+
+**Hypothesis H11.** The companion `accessibility_info` read on the host (`AX_CORESIMULATOR`) can be the single snapshot alternate in place of XCTest.
+
+**Background.** Upstream chose the guest AX bridge in issue #2192 (PRs #2209 and #2237). Upstream rejected the public macOS AX read, because a list took 1.3 to 2.5 s and the tree was flat (depth 1 against 4 for XCTest). The private host-side CoreSimulator read never ran in that spike: it got no `--private-tool` and produced 0 cells. PR #2209 calls this "missing test setup, not bridge viability". So the host read was skipped, not rejected because of a measurement. Evidence: [docs/evidence/ios-simulator-ax-bridge-2026-09-02-corrected.md](../../evidence/ios-simulator-ax-bridge-2026-09-02-corrected.md). The Claude Desktop facts about its `coresimulator` transport come from a static reverse-engineering report, not from measurements.
+
+Compare three routes on the same screen: (a) companion `accessibility_info` with `AX_CORESIMULATOR`, `NESTED` format; (b) companion `accessibility_info` with `AXBRIDGE`, `NESTED` format; (c) our guest bridge `describe`; (d) the XCTest runner snapshot as the baseline.
+
+Use the six screens of the #2192 corpus: quiet, list, nested-scroll, alert, system-surface, xctest-stress.
+
+| ID | Measure | Detail |
+| --- | --- | --- |
+| H11.1 | Speed | Warm p50 and p95, p95 after an app relaunch, and the first read with a cold companion. For each route and each screen |
+| H11.2 | Fidelity | Depth, node count, roles, labels, values, identifiers, frames, traits, and the focused element, against the bridge tree on the same screen. State if a mapper to our snapshot facts (`snapshot-source/tree.ts`) is possible with no invented data |
+| H11.3 | Coverage of what the bridge refuses | System alerts, the software keyboard, `SafariViewService` sheets, iPad windowed apps, WebKit and remote content |
+| H11.4 | Main-thread load | During repeated reads, measure the app's main-thread busy time and the input latency (for example, a HID tap at the same time) for each route. This tells if the host read removes the "Simulator becomes unresponsive" problem, or only the XCTest overhead. Read together with H1 |
+| H11.5 | Concurrency | Host reads and guest bridge reads at the same time, and with HID input. Pass: no crash and no wrong tree |
+
+**Report.** Put the results in `MAC_RESULTS.md`. End the H11 section with a clear **GO** or **NO-GO** for "companion `AX_CORESIMULATOR` as the single snapshot alternate in place of XCTest", with the reason.
+
 ### Phase D. Text entry correctness
 
 From [GAP_DEEP_DIVE.md section 7](./GAP_DEEP_DIVE.md#7-consolidated-mac-verification-list), tests 1 to 10. The AX value-set tests (1 to 3) are for the record only: ADR 0011 rejects AX value set. Focus on tests 4 to 10 and on these:
@@ -133,7 +153,7 @@ These statements are in the docs today but nobody has verified them. Mark each o
 3. Update [PRD.md section 0](./PRD.md#0-current-status): change "macOS host verification" from "Not started" to the real state.
 4. In the summary, say clearly which of these decisions the results support:
    - Keep the minimize-XCTest direction (H1).
-   - Use the companion AX as the snapshot alternate (H3, H4).
+   - Use the companion `AX_CORESIMULATOR` read as the snapshot alternate (H3, H4, H11): give GO or NO-GO.
    - Build native `fill` (H8, H10).
    - Raise the bridge idle limit (E1).
 5. Commit and push to `origin` only.
