@@ -17,7 +17,10 @@ import {
 } from '@agent-device/contracts/application-lifecycle-interaction';
 import { isDeepLinkTarget, isWebUrl } from '@agent-device/contracts/command';
 import { hasSimulatorBridge } from './snapshot-observability.ts';
-import { isLocalIdbEligibleSimulator } from './simulator-native/backend-config.ts';
+import {
+  isLocalIdbEligibleSimulator,
+  readIosSimulatorBackend,
+} from './simulator-native/backend-config.ts';
 import { ensureAppleReady, type AppleReadinessOptions } from './readiness/runtime.ts';
 import {
   resolveRunnerPrewarmPolicy,
@@ -40,6 +43,7 @@ const POST_CLOSE_SETTLE_MS = 300;
 let launchConfirmationModule: Promise<typeof import('./launch-confirmation.ts')> | undefined;
 const loadLaunchConfirmation = () =>
   (launchConfirmationModule ??= import('./launch-confirmation.ts'));
+let idbBinaryModule: Promise<typeof import('./simulator-native/idb-binary.ts')> | undefined;
 let expoDevClientLaunchModule: Promise<typeof import('./expo-dev-client-launch.ts')> | undefined;
 const loadExpoDevClientLaunch = () =>
   (expoDevClientLaunchModule ??= import('./expo-dev-client-launch.ts'));
@@ -177,6 +181,28 @@ function warmSimulatorNativeCompanionInBackground(
     .catch(() => {});
 }
 
+/**
+ * Whether a native input path can serve this open, so the plan need not prepare the runner. It
+ * reads configuration and checks that the companion executable exists; it starts nothing. A host
+ * with no environment, a non-local target, an explicit `xctest` selection, or a missing companion
+ * answers false, and the open keeps today's speculative runner prewarm.
+ */
+async function simulatorNativeInputAvailable(
+  host: Pick<AppleLifecycleServices, 'hostEnvironment'>,
+  device: DeviceInfo,
+): Promise<boolean> {
+  const env = host.hostEnvironment?.env;
+  if (env === undefined || !isLocalIdbEligibleSimulator(device)) return false;
+  if (readIosSimulatorBackend(env) === 'xctest') return false;
+  try {
+    const { resolveIdbCompanionBinary } = await (idbBinaryModule ??=
+      import('./simulator-native/idb-binary.ts'));
+    return (await resolveIdbCompanionBinary(env)) !== undefined;
+  } catch {
+    return false;
+  }
+}
+
 async function openAppleApplication(
   host: AppleLifecycleServices,
   binding: BoundAppleInteractor,
@@ -186,7 +212,13 @@ async function openAppleApplication(
   const timing: MutableOpenTiming = {};
   const localIosSimulator = isIosSimulator(binding.device);
   const runner = createRunnerPrewarm(host, binding, input, timing);
-  const policy = resolveRunnerPrewarmPolicy(binding.device, input, host.runnerFreeObservation);
+  const nativeInputAvailable = await simulatorNativeInputAvailable(host, binding.device);
+  const policy = resolveRunnerPrewarmPolicy(
+    binding.device,
+    input,
+    host.runnerFreeObservation,
+    nativeInputAvailable,
+  );
   if (policy.runnerDemand) timing.runnerDemand = policy.runnerDemand;
   releaseSpeculativeRunner(host, binding, input, policy);
   const { shouldPrewarmRunner } = policy;
