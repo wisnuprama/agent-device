@@ -982,6 +982,7 @@ These reasons can come from more than one command.
 | `idb_protocol_error` | The gRPC frames, protobuf payload, or response headers broke the wire protocol. |
 | `idb_request_timeout` | The companion did not answer within the request budget. |
 | `idb_operation_unsupported` | The companion cannot perform the requested operation for this target. |
+| `idb_text_entry_unverified` | HID text was sent, but the focused field does not show it; the text may have landed. |
 | `human_has_control` | A human holds the simulator lease, so an agent mutation must not run. |
 | `human_handoff_observation_required` | A human handoff needs one fresh observation before agent mutations can resume. |
 | `idb_stream_closed` | The gRPC call or its response stream closed before the exchange completed. |

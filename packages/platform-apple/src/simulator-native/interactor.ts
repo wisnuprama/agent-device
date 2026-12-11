@@ -4,12 +4,13 @@ import type {
   Interactor,
   PressPointOptions,
   RunnerContext,
+  TypeTextBackendResult,
 } from '@agent-device/contracts/interactor-types';
 import { singlePointerPlanEndpoints } from '@agent-device/gestures/gesture-plan';
 import { emitDiagnostic } from '@agent-device/host-kit/diagnostics';
 import type { DeviceInfo } from '@agent-device/kernel/device';
 import { AppError, createRequestCanceledError } from '@agent-device/kernel/errors';
-import type { Point } from '@agent-device/kernel/snapshot';
+import type { Point, RawSnapshotNode } from '@agent-device/kernel/snapshot';
 import type { EnvMap } from '@agent-device/kernel/source-value';
 
 import { isAppleFoldableSimulator } from '../foldable/orientation.ts';
@@ -77,8 +78,9 @@ const INTERACTOR_METHOD_ROUTES = {
   // The runner books its text-entry tap witness on focus, which the next `type` confirms.
   focus: 'arbitrated',
   // The runner confirms the focused text input (`TextEntryFocusNotConfirmed`, `textEntryRoute`);
-  // companion HID text cannot, so it could succeed with no field focused.
-  type: 'arbitrated',
+  // the native path confirms it from the AX tree before it sends the first key, and verifies the
+  // value after it. A field it cannot confirm stays on the runner.
+  type: 'native',
   fill: 'arbitrated',
   fillRef: 'arbitrated',
   scroll: 'arbitrated',
@@ -172,13 +174,15 @@ type NativeMutationOptions = Readonly<{
 
 /**
  * Wraps `base` so a local iPhone or iPad simulator serves taps, presses, swipes, pinches,
- * hardware buttons, lock, shake, and rotation through the bundled `idb_companion`. Focus and typing
- * stay on `base`, which books and confirms the focused text input, and a foldable simulator stays on
- * `base`, which maps the lit panel. Every mutation runs under the control lease, so a
- * human holding the simulator refuses the call before anything is dispatched. A native attempt
- * falls back to `base` only when it proved it reached nothing and the companion was unavailable
- * (see `isSafeToFallbackToXctest`); an attempt that may have landed, a canceled one, or one a
- * human interrupted is never replayed (ADR 0005, ADR 0011). Under `auto`, a family of native
+ * hardware buttons, lock, shake, rotation, and confirmed text entry through the bundled
+ * `idb_companion`. Text entry reaches the companion only when the AX tree confirms one focused,
+ * non-secure text input and the text is printable ASCII; every other entry, `fill`, and `focus`
+ * stay on `base`, which books the runner's text-entry witness and clears the field. A foldable
+ * simulator stays on `base`, which maps the lit panel. Every mutation runs under the control
+ * lease, so a human holding the simulator refuses the call before anything is dispatched. A native
+ * attempt falls back to `base` only when it proved it reached nothing and the companion was
+ * unavailable (see `isSafeToFallbackToXctest`); an attempt that may have landed, a canceled one, or
+ * one a human interrupted is never replayed (ADR 0005, ADR 0011). Under `auto`, a family of native
  * calls that failed repeatedly on one simulator is degraded, and later calls of it go to `base`
  * directly. Any device the controller cannot serve gets `base` itself.
  */
@@ -250,8 +254,12 @@ export function iosSimulatorNativeInteractor(
           return result;
         } catch (error) {
           if (leaseSignal.aborted) throw interruptedWrite(error, leaseSignal);
-          // The failing call itself never replays; only later calls skip a degraded family.
-          controller.recordOperationFailure(device.id, family, error);
+          // The failing call itself never replays; only later calls skip a degraded family. An
+          // operation the companion cannot perform at all is not a channel failure, so it does
+          // not count toward degrading the family.
+          if (!isUnsupportedCapability(error)) {
+            controller.recordOperationFailure(device.id, family, error);
+          }
           if (!isSafeToFallbackToXctest(error)) throw error;
           emitDiagnostic({
             level: 'debug',
@@ -455,6 +463,40 @@ export function iosSimulatorNativeInteractor(
         unlessFoldable,
       );
   }
+  // Text entry chooses its route before the first key: the AX tree must confirm one focused,
+  // non-secure text input, and the text must be plain printable ASCII. A route that cannot be
+  // confirmed stays on `base`, so the runner books the same witness it always did. Once a key is
+  // sent the attempt is never replayed; the read-back in `nativeFn` fails the call as unverified.
+  interactor.type = async (text, delayMs) => {
+    let beforeValue: string | undefined;
+    return await withNativeMutation<TypeTextBackendResult | void>(
+      'type',
+      async (client, signal) => {
+        await client.typeText(text, { signal });
+        const after = await readFocusedTextEntry(base, ctx).catch(() => undefined);
+        if (
+          beforeValue === undefined ||
+          after === undefined ||
+          !textShowsEntry(beforeValue, after.value, text)
+        ) {
+          throw textEntryUnverifiedError(device, text, after?.value.length ?? 0);
+        }
+        return undefined;
+      },
+      async () => (delayMs === undefined ? await base.type(text) : await base.type(text, delayMs)),
+      {
+        skipNative: async () => {
+          beforeValue = undefined;
+          if ((delayMs ?? 0) > 0 || !isHidPlainAscii(text)) return true;
+          if (await isFoldable()) return true;
+          const focused = await readFocusedTextEntry(base, ctx).catch(() => undefined);
+          if (focused === undefined) return true;
+          beforeValue = focused.value;
+          return false;
+        },
+      },
+    );
+  };
   return interactor;
 }
 
@@ -539,6 +581,100 @@ function distance(a: Point, b: Point): number {
 
 function midpoint(a: Point, b: Point): Point {
   return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+}
+
+/** The native text-entry facts the AX tree must show: one field, focused, editable, not secure. */
+const TEXT_ENTRY_NODE_TYPES: ReadonlySet<string> = new Set<string>([
+  'TextField',
+  'TextView',
+  'SearchField',
+]);
+
+/**
+ * Reads the text entry the AX tree reports as focused. Answers `undefined` when the tree is
+ * unavailable, no field or more than one field has focus, or the focused field is secure: each of
+ * those keeps the command on the runner rather than guessing.
+ */
+async function readFocusedTextEntry(
+  base: Interactor,
+  ctx: RunnerContext,
+): Promise<Readonly<{ value: string }> | undefined> {
+  const result = await base.snapshot({
+    ...(ctx.appBundleId === undefined ? {} : { appBundleId: ctx.appBundleId }),
+    ...(ctx.signal === undefined ? {} : { signal: ctx.signal }),
+  });
+  if (!('nodes' in result) || !Array.isArray(result.nodes)) return undefined;
+  const focused = result.nodes.filter((node) => node.focused === true && isTextEntryNode(node));
+  if (focused.length !== 1) return undefined;
+  return { value: focused[0]?.value ?? '' };
+}
+
+function isTextEntryNode(node: RawSnapshotNode): boolean {
+  if (node.password === true || node.type === 'SecureTextField') return false;
+  return (
+    node.editable === true || (node.type !== undefined && TEXT_ENTRY_NODE_TYPES.has(node.type))
+  );
+}
+
+/**
+ * Whether HID text can carry this entry as typed keys. Printable ASCII has one key per character
+ * on every layout; a newline is a key press with different semantics, and any other code point
+ * needs the layout or the pasteboard, so those stay on the runner.
+ */
+function isHidPlainAscii(text: string): boolean {
+  if (text.length === 0) return false;
+  for (const character of text) {
+    const codePoint = character.codePointAt(0) ?? 0;
+    if (codePoint < 0x20 || codePoint > 0x7e) return false;
+  }
+  return true;
+}
+
+/**
+ * Whether the field now shows the entry. The value may carry a formatter, autocapitalization, or
+ * inserted spaces, so letters and digits are compared without them; the value must also have
+ * changed, so a no-op entry never passes. A punctuation-only entry can only be checked by the
+ * change itself.
+ */
+function textShowsEntry(before: string, after: string, text: string): boolean {
+  if (after === before) return false;
+  const wanted = comparableEntryText(text);
+  if (wanted.length === 0) return true;
+  return comparableEntryText(after).includes(wanted);
+}
+
+function comparableEntryText(value: string): string {
+  return value.toLowerCase().replaceAll(/[^\p{L}\p{N}]+/gu, '');
+}
+
+function textEntryUnverifiedError(
+  device: DeviceInfo,
+  entered: string,
+  observedValueLength: number,
+): AppError {
+  return simulatorNativeError(
+    'COMMAND_FAILED',
+    'The native text entry could not be verified on the focused field.',
+    {
+      reason: SIMULATOR_NATIVE_REASONS.textEntryUnverified.reason,
+      dispatched: 'unknown',
+      details: {
+        deviceId: device.id,
+        enteredLength: Array.from(entered).length,
+        observedValueLength,
+      },
+      hint: 'The text may have landed. Read the focused field before you type again.',
+    },
+  );
+}
+
+/** Whether a typed failure says the companion build cannot perform the operation at all. */
+function isUnsupportedCapability(error: unknown): boolean {
+  return (
+    error instanceof AppError &&
+    error.details?.reason === SIMULATOR_NATIVE_REASONS.unsupportedOperation.reason &&
+    error.details.dispatched === 'no'
+  );
 }
 
 function describeReason(error: unknown): string | undefined {

@@ -471,7 +471,7 @@ describe('ineligible targets keep the base interactor unchanged', () => {
 });
 
 describe('operations the companion cannot serve stay on base', () => {
-  it('routes simple ASCII type to base even when the companion supports HID text', async () => {
+  it('keeps simple ASCII type on base when the AX tree confirms no focused field', async () => {
     const { interactor, base, server } = await createHarness({
       serverOptions: { companionInfo: { hidText: true } },
     });
@@ -479,7 +479,7 @@ describe('operations the companion cannot serve stay on base', () => {
     await interactor.type('hello');
 
     expect(base.type).toHaveBeenCalledWith('hello');
-    expect(server.recordedCalls).toHaveLength(0);
+    expect(server.recordedHidEvents).toHaveLength(0);
   });
 
   it('routes an endpoint-hold drag to base so the runner keeps its hold timing', async () => {

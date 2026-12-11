@@ -29,6 +29,8 @@ export const SIMULATOR_NATIVE_REASONS = {
   timeout: { reason: 'idb_request_timeout' },
   // The companion cannot perform the requested operation for this target.
   unsupportedOperation: { reason: 'idb_operation_unsupported' },
+  // HID text was sent, but the focused field does not show it; the text may have landed.
+  textEntryUnverified: { reason: 'idb_text_entry_unverified' },
   // A human holds the simulator lease, so an agent mutation must not run.
   humanHasControl: { reason: 'human_has_control' },
   // A human handoff needs one fresh observation before agent mutations can resume.
