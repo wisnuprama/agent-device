@@ -14,6 +14,18 @@
 - **No tool finished the full Shopee task.** `back` and `snapshot` after a breaker trip still need the runner, and the runner times out on Shopee.
 - **Shopeenator today (agent-device 0.21.46) already uses the bridge** for snapshots. It still uses XCTest or `simctl` for every action.
 
+### Best method at a glance
+
+| Best method | Scenarios |
+| --- | --- |
+| Claude native helper | screenshot, home, swipe, type text, back |
+| Claude native helper or idb_companion (tie) | tap |
+| Simulator AX bridge | reading the UI tree, provided the breaker is fixed |
+| XCTest runner | `fill` only, because nothing else can clear and replace a value today |
+| idb_companion | first action after `open`, with no runner start |
+| idb_companion + Simulator AX bridge | concurrent reads and taps |
+| None yet | the full Shopee task |
+
 ### Best method per scenario
 
 The columns are the four methods that can serve an action, not the products. **Claude native helper** is Claude Desktop's persistent `claude-ios-sim` process (HID input, screen capture; per the reverse-engineering notes it also reads AX through the simulator, but it exposes no UI tree tool). **idb_companion** is the companion on this fork branch. **XCTest runner** is the agent-device runner (`xcodebuild`), plus `simctl` for screenshots. **Simulator AX bridge** is agent-device's host AX bridge.
@@ -246,6 +258,45 @@ Coverage detail (H11.2, H11.3):
 | H8 to H10 HID key combos, pasteboard | NOT RUN | |
 | H11.4 main-thread load | NOT RUN | |
 | H11.5 concurrency | PASS | 20 companion `axbridge` reads, 20 of our bridge snapshots and 20 HID taps at the same time: 0 errors, companion alive. Medians: companion read 184 ms, our snapshot 183 ms (max 591), tap 223 ms |
+
+## 3f. Architecture: Claude native helper against our stack (input for the fork redesign)
+
+Sources: the reverse-engineering report "How Claude Desktop Controls the iOS Simulator" (Claude Desktop 18.35363.2, static analysis, not measured), the Claude Desktop run in section 3b (19.9903.0, measured), and the H11 results in section 3e. Each claim says which source it rests on.
+
+### The AX read is the same design
+
+- Both run a reader **inside** the simulator that calls Apple's private XCTest accessibility API (`XCTAccessibilityFramework`, `userTestingSnapshotForElement:options:error:`). The host drives it over a socket, and the process stays alive between reads. (Report.)
+- Claude ships Meta's `SimulatorFrameworkBridge-iOS`, the same guest binary that `idb_companion` ships. agent-device has its own bridge. (Report; Homebrew 1.7.8 layout.)
+- Measured on the Shopee home screen (section 3e): Meta's bridge through the companion `axbridge` route took about 125 ms and returned 595 raw nodes. Our bridge took 101 ms and returned 121 normalized nodes with the same identifiers. **For reads we are equal or a little faster. The bridge does not need to be replaced.**
+
+### Everything else is laid out differently
+
+```
+Claude Desktop                          agent-device (this fork)
+--------------                          ------------------------
+claude-ios-sim (one host process)       idb_companion (separate process, gRPC)
+ +- CoreSimulator private framework      +- HID input (Indigo)
+ +- HID: DTUHID or Indigo                +- screenshot over gRPC
+ +- display: IOSurface + H.264          our AX bridge (guest process)
+ +- HID text                            XCTest runner (xcodebuild)
+ +- SimulatorFrameworkBridge (guest)     +- fill, back, alerts, AX fallback
+     +- AX fallback: host CoreSimulator
+```
+
+| Concern | Claude native helper | agent-device fork | Source | Effect seen on this Mac |
+| --- | --- | --- | --- | --- |
+| AX read fails | Falls back to the host CoreSimulator read (fast, flat) | Falls back to the XCTest runner; the single-failure breaker keeps it there until the app or daemon restarts | Report; section 3d | Our fallback costs 6 to 12 s on Shopee and times out. **Largest practical gap** |
+| Process ownership | One helper owns input, display and AX | Three processes; only the runner can do `fill`, `back` and alerts | Report; section 3c | Runner-only steps fail the Shopee task |
+| HID transport | DTUHID (newer XPC digitizer) or legacy Indigo; its log chose `dtuhid` | Companion 1.7.8 (Indigo); no `hidText` | Report; Claude log; section 2 finding 7 | Claude types (144 ms) and does edge `back`; we cannot (D5 blocked, H7 failed). That DTUHID is the reason is **inferred** |
+| Display | IOSurface framebuffer callbacks, H.264 through VideoToolbox | Screenshot over gRPC; stream API not wired to a route | Report; PRD | Claude screenshot 145 ms against our 209 ms (CLI start included) |
+| Warm-up | Helper warmed before first use | Companion warmed on `open` or `keepHot`; runner prepared unless the plan says otherwise | Report; E4 | First action after `open` skips the runner only for a taps-only plan |
+
+### What the redesign should take from this
+
+1. **Keep our AX bridge.** Replace its fallback: a read failure must not move the app session to the runner. Retry the bridge with a count and a cooldown, or fall back to a fast read (the host CoreSimulator read is flat, so use it only for coarse checks), never straight to the runner.
+2. **One owned native helper for input and display.** It owns HID taps, keys, gestures, the edge `back` gesture, and capture. That removes the runner from the hot path.
+3. **Prove DTUHID first.** Check whether DTUHID gives text entry and the iOS edge-back gesture where the companion's Indigo path does not. This decides whether we patch `idb_companion` or build our own helper.
+4. **Keep the XCTest runner only for what has no native route** (`fill` until HID key combos are proven, system alerts), off the hot path.
 
 ## 4. Open items and next steps
 
