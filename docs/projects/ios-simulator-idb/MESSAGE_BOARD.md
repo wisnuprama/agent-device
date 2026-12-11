@@ -4,8 +4,8 @@
 **Worker Pool:** DeepSeek V4.1 Flash (`opencode` / `openrouter/deepseek/deepseek-v4.1-flash-1017`, `variant: high`), Claude Sonnet 5.5 (`claudeAgent`), Claude Opus 5.5 (`claudeAgent`)  
 **Owner:** Wisnu  
 **Branch:** `perf/ios-simulator-control` on `origin` (`git@github.com:wisnuprama/agent-device.git`)  
-**PR:** [PR #1](https://github.com/wisnuprama/agent-device/pull/1) (base `main` at `fb315197c`, pushed HEAD `ebed4fd46`)  
-**References:** [PRD.md](./PRD.md) | [TECH_DESIGN.md](./TECH_DESIGN.md) | [SHOPEENATOR_INTEGRATION.md](./SHOPEENATOR_INTEGRATION.md) | [ADR 0042](../../adr/0042-ios-simulator-idb-companion.md)
+**PR:** [PR #1](https://github.com/wisnuprama/agent-device/pull/1) (base `main` at `fb315197c`, head: see the PR; validated at `9c941836d`)  
+**References:** [PRD.md](./PRD.md) | [TECH_DESIGN.md](./TECH_DESIGN.md) | [SHOPEENATOR_INTEGRATION.md](./SHOPEENATOR_INTEGRATION.md) | [VALIDATION.md](./VALIDATION.md) | [ADR 0042](../../adr/0042-ios-simulator-idb-companion.md)
 
 ---
 

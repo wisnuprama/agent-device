@@ -23,10 +23,10 @@ The implementation plan for these decisions is in [FORK_PATCH_PLAN.md](./FORK_PA
 
 The facts:
 
-1. Most of the patch is new code that only the fork owns. 34 new files hold 14,637 lines (7,016 production, 6,633 test, 988 docs). New files never conflict.
+1. Most of the patch is new code that only the fork owns. 38 new files hold 16,256 lines (7,759 production, 5,890 test, 2,607 docs) at `9c941836d`. New files never conflict. The row counts below were measured at `78c194718`, before five documents and the Mac handoff existed.
 2. The patch edits 17 upstream files with +389 / -46 lines. 11 of these are production files (+304 / -28).
-3. Fork `main` is 3 commits behind upstream `main` (`9f163aea5`). A trial rebase onto upstream `main` has 0 conflicts.
-4. Upstream has an open release PR, callstack/agent-device#5509 (`release: 0.22.0`, 2,061 files, +119,679 / -30,527). Its branch `release/0.22.0` is 233 commits ahead of fork `main`. A trial rebase onto it has 3 conflicting files and 105 conflict lines.
+3. Fork `main` is 6 commits behind upstream `main` (2026-12-11). A trial rebase onto upstream `main` has 0 conflicts.
+4. Upstream released `v0.22.0` on 2026-12-10. The tag is 4 commits after the fork base `fb315197c`: three fixes and one squashed release commit. A trial merge at `9c941836d` has 3 conflicted files, one block each: `docs/adr/README.md` (2 lines), `scripts/layering/platform-package-policy.test.ts` (90 lines) and `src/platform-runtime-operation-host.ts` (4 lines). The release branch held 233 commits before upstream squashed them into that one commit.
 5. 0.22.0 adds `docs/adr/0042-cloud-sessions-through-installed-plugins.md`. The fork ADR uses the same number 0042.
 6. Upstream is fast. Fork `main` has 590 upstream commits in the last 30 days. Upstream shipped 5 stable releases from 2026-11-26 to 2026-12-09.
 7. Five edited files are hot upstream: `packages/platform-apple/src/interactor.ts` (42 commits in 3 months), the three `scripts/layering/*` files (62, 15, 13), and the generated `website/docs/docs/error-reasons.md` (52).

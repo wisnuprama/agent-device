@@ -3,8 +3,9 @@
 **Status:** Plan, not implemented. On hold: do not start any code change until Wisnu says so.  
 **Last Updated:** 2026-12-11  
 **Branch analyzed:** `perf/ios-simulator-control` at `78c194718`, fork `main` at `fb315197c`  
+**Re-measured:** 2026-12-11 at `9c941836d` (see [VALIDATION.md](./VALIDATION.md))  
 **Upstream checked:** tag `v0.22.0` (`2978c592c`, released 2026-12-10) and upstream `main` (`9f854ac08`)  
-**Related:** [UPSTREAM_MAINTENANCE.md](./UPSTREAM_MAINTENANCE.md) | [PRD.md](./PRD.md) | [TECH_DESIGN.md](./TECH_DESIGN.md)
+**Related:** [UPSTREAM_MAINTENANCE.md](./UPSTREAM_MAINTENANCE.md) | [VALIDATION.md](./VALIDATION.md) | [PRD.md](./PRD.md) | [TECH_DESIGN.md](./TECH_DESIGN.md)
 
 ## 1. Goal and Owner Decisions
 
@@ -18,13 +19,17 @@ The owner decisions in [UPSTREAM_MAINTENANCE.md Section 0](./UPSTREAM_MAINTENANC
 4. Mark every fork-owned file and every fork edit in an upstream file.
 5. Do not overengineer. Make the smallest change that keeps the merge cost low.
 
+[VALIDATION.md](./VALIDATION.md) section 6 gives three simplifications to this plan. In short:
+do not edit the ADR citation guard, let the ADR leave `docs/adr/` if that is acceptable, and
+rebase the current branch instead of rebuilding it. Each one removes an upstream edit.
+
 Result of this plan:
 
 | Measure | Today | After this plan |
 | --- | --- | --- |
 | Upstream files with fork edits | 17 (16 hand-written, 1 generated) | 11 (10 hand-written, 1 generated) |
 | Hand-written lines in upstream files | +373 / -46 | about +62 / -8, plus about 44 marker lines |
-| Conflicts on a rebase onto `v0.22.0` | 3 files, 105 lines | 0 expected (**not verified** by a trial rebase) |
+| Conflicts on a rebase onto `v0.22.0` | 3 files, 96 content lines (one block each, verified by a trial merge at `9c941836d`) | 0 expected (**not verified** by a trial rebase) |
 | Hot upstream files (more than 15 commits in 3 months) | 7 | 4 (`interactor.ts`, `core/screenshot.ts`, `runtime.ts`, and `docs/adr/README.md` with one block at the end of the file) |
 | Edits that cannot carry a marker (JSON) | 1 (`packages/platform-apple/package.json`) | 0 |
 

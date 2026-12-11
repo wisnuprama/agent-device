@@ -2,9 +2,9 @@
 
 **Status:** Implementation complete on Linux. Waiting for macOS host verification.  
 **Last Updated:** 2026-12-11  
-**Pull Request:** [wisnuprama/agent-device#1](https://github.com/wisnuprama/agent-device/pull/1) (head `6c6b01a39`)  
+**Pull Request:** [wisnuprama/agent-device#1](https://github.com/wisnuprama/agent-device/pull/1) (head: see the PR; the branch was validated at `9c941836d`)  
 **Branch:** `perf/ios-simulator-control`  
-**Related:** [Shopeenator Integration Guide](./SHOPEENATOR_INTEGRATION.md) | [TECH_DESIGN.md](./TECH_DESIGN.md) | [MESSAGE_BOARD.md](./MESSAGE_BOARD.md) | [Gap Analysis vs Claude Desktop](./GAP_ANALYSIS.md) | [ADR 0042](../../adr/0042-ios-simulator-idb-companion.md)  
+**Related:** [Shopeenator Integration Guide](./SHOPEENATOR_INTEGRATION.md) | [TECH_DESIGN.md](./TECH_DESIGN.md) | [MESSAGE_BOARD.md](./MESSAGE_BOARD.md) | [Gap Analysis vs Claude Desktop](./GAP_ANALYSIS.md) | [Validation of the work](./VALIDATION.md) | [ADR 0042](../../adr/0042-ios-simulator-idb-companion.md)  
 **Distribution Target:** Shopeenator desktop app (Tauri + Rust + Bun single-file executable) and standard `agent-device` CLI / MCP / SDK.
 
 ## 0. Current Status
