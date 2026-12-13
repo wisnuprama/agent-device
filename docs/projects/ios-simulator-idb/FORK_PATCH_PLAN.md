@@ -1,6 +1,6 @@
 # Fork Patch Plan: Restructure the `idb_companion` Accelerator for Low Merge Cost
 
-**Status:** Plan, not implemented. On hold: do not start any code change until Wisnu says so.  
+**Status:** Superseded (2026-12-11). Do not implement this plan. The fork redesign moves the fork into the Shopeenator repo as a patch set on the pinned tag `v0.21.46`: see `docs/projects/agent-device-fork/README.md` in the Shopeenator repo (branch `docs/agent-device-fork`). The marker convention (section 3) and the thin-seam method carry over to that design. The ADR prefix scheme (section 2) does not apply: the patch set has no ADR in `docs/adr/`.  
 **Last Updated:** 2026-12-11  
 **Branch analyzed:** `perf/ios-simulator-control` at `78c194718`, fork `main` at `fb315197c`  
 **Re-measured:** 2026-12-11 at `9c941836d` (see [VALIDATION.md](./VALIDATION.md))  

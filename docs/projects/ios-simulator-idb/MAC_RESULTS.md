@@ -305,6 +305,13 @@ claude-ios-sim (one host process)       idb_companion (separate process, gRPC)
 - **Companion path for actions.** Accepted: taps, screenshots and other HID actions go through the companion. Ship it with the UDS transport under Bun and the bundle-script fix (copy `SimulatorFrameworkBridge-*`).
 - **Native `back` and text entry.** Noted as the main gap to Claude Desktop. Both need design work: an edge-gesture method other than a plain HID swipe (H7 failed), and a companion with `hidText`.
 
+**Redesign (2026-12-11).** The new fork design replaces the open items below. It lives in the Shopeenator repo: `docs/projects/agent-device-fork/README.md` (branch `docs/agent-device-fork`), with the probe results in `spike-results.md` next to it. Its decisions:
+- The fork moves to the Shopeenator repo as a clean patch set on the pinned upstream tag `v0.21.46`. This repository becomes an archive, used only as reference for the previous MVP and its learning points.
+- Actions use the stock idb companion **1.8.0** from the GitHub release (the Homebrew tap still has 1.7.8). 1.8.0 has `hid_text`. Text with `layout=US` takes 82 to 86 ms on the server.
+- Finding 7 and H7 are explained: 1.7.8 already used DTUHID. The companion `HIDSwipe` has no edge field. FBSimulatorControl 1.8.0 `edgeSwipe` went back 11 of 11 times. `back` uses the tree back button with a HID tap first, then a small edge-back helper.
+- The breaker gets a failure count, a cooldown, a half-open probe and a typed failure in place of a cold runner start.
+- That design answers items 1 and 2 below (stock 1.8.0 over UDS only; a `route` field on each action). For item 3, the default transport becomes `uds` in all runtimes. The strict `idb` mode stays a test override, and Shopeenator does not set it.
+
 
 1. **Pick the companion build.** Decide whether to patch the companion so it honors `--grpc-bind-address`, or to rely on UDS only. The second option works today (finding 3) and needs no patch.
 2. **Prove the route for every action.** Add a check that shows which backend served each action (the CLI result does not say). Without it, "no speed change" on swipe cannot be told apart from "not routed". Evidence: the companion process and socket exist, and tap and screenshot times dropped.
