@@ -5,10 +5,19 @@ import { assertScreenshotCaptureSupport } from '@agent-device/contracts/screensh
 import { appleScreenshotCaptureCapabilities } from '../screenshot-support.ts';
 import type { EnvMap } from '@agent-device/kernel/source-value';
 import { emitDiagnostic } from '@agent-device/host-kit/diagnostics';
-import { copyHostFile } from '@agent-device/host-kit/host-file';
+import {
+  copyHostFile,
+  ensureHostDirectory,
+  writeHostBinaryFile,
+} from '@agent-device/host-kit/host-file';
 import { copySimulatorFileToHost } from './simulator-files.ts';
 import { Deadline, retryWithPolicy } from '@agent-device/host-kit/retry';
-import { AppError, isRequestCanceledError } from '@agent-device/kernel/errors';
+import {
+  AppError,
+  createRequestCanceledError,
+  errorMessage,
+  isRequestCanceledError,
+} from '@agent-device/kernel/errors';
 import {
   readRunnerScreenCaptureMetadata,
   type RunnerScreenCaptureMetadata,
@@ -50,8 +59,18 @@ import { ensureBootedSimulator, readSimulatorBootState } from './simulator.ts';
 import { runSimctlForDevice } from './simctl-execution.ts';
 import { SIMCTL_SHUTDOWN_STATE } from './simctl.ts';
 import { extractAppleToolErrorMeta } from './tool-diagnostics.ts';
-import { resolveAppleToolProvider, SIMCTL_REASONS } from './tool-provider.ts';
+import {
+  hasScopedAppleToolProvider,
+  resolveAppleToolProvider,
+  SIMCTL_REASONS,
+} from './tool-provider.ts';
 import { isCommandTimeoutError } from '@agent-device/host-kit/command';
+import {
+  isLocalIdbEligibleSimulator,
+  readIosSimulatorBackend,
+} from '../simulator-native/backend-config.ts';
+import { SIMULATOR_NATIVE_REASONS } from '../simulator-native/errors.ts';
+import type { SimulatorNativeController } from '../simulator-native/index.ts';
 import { resolveIosPhysicalDeviceControl } from './physical-device-control.ts';
 
 type SimulatorScreenshotFlowDeps = {
@@ -102,6 +121,16 @@ type SimulatorScreenshotFlowDeps = {
     pixelDensity: number | undefined,
     sourcePixelDensity: number | undefined,
   ) => Promise<void>;
+  /**
+   * Captures through the bundled `idb_companion` when it can serve this simulator. It answers
+   * `undefined` when the native path is unavailable or failed before writing, and the `simctl`
+   * capture then runs; the answer carries the screen scale the image was encoded at.
+   */
+  captureWithIdb?: (
+    device: DeviceInfo,
+    outPath: string,
+    options: { env: Readonly<EnvMap>; signal?: AbortSignal },
+  ) => Promise<{ screenScale?: number } | undefined>;
   captureWithRunner: (
     device: DeviceInfo,
     outPath: string,
@@ -134,6 +163,7 @@ const defaultSimulatorScreenshotFlowDeps: SimulatorScreenshotFlowDeps = {
   resolveCaptureTarget: resolveAppleCaptureTarget,
   captureWithRetry: captureSimulatorScreenshotWithRetry,
   normalizeDensity: normalizeIosSimulatorScreenshotDensity,
+  captureWithIdb: captureSimulatorScreenshotWithIdb,
   captureWithRunner: captureScreenshotViaRunner,
   shouldFallbackToRunner: shouldRetryIosSimulatorScreenshot,
 };
@@ -210,6 +240,18 @@ export async function captureSimulatorScreenshotWithFallback(
 
   const captureWithFallback = async (): Promise<void> => {
     if (resolveAppleToolProvider().simulatorScreenshotBackend !== 'runner') {
+      // A masked capture and a named panel stay on `simctl`: the companion neither masks nor
+      // chooses a display, so a foldable never captures its dark panel.
+      if (options.screenMask === undefined && display === undefined && deps.captureWithIdb) {
+        const native = await deps.captureWithIdb(device, outPath, {
+          env: options.env,
+          signal: options.runnerOptions?.signal,
+        });
+        if (native) {
+          await deps.normalizeDensity(device, outPath, options.pixelDensity, native.screenScale);
+          return;
+        }
+      }
       try {
         await captureAndNormalize();
         return;
@@ -329,6 +371,93 @@ function emitSinglePanelCountStaleDiagnostic(device: DeviceInfo, display: string
       ...(display ? { display } : {}),
       hint: 'The device was known to have one panel, but its panel table now lists several, so this capture named no panel and may show a dark one. Retake the screenshot; the next capture reads the panel table first.',
     },
+  });
+}
+
+/**
+ * The budgets an `auto` companion capture runs under. `simctl` is the intended path when the
+ * companion is slow, so a slow companion start or capture must leave most of the screenshot budget
+ * to it. An explicit `idb` selection keeps the companion's own default budgets.
+ */
+const AUTO_IDB_SCREENSHOT_CONNECT_TIMEOUT_MS = 2_500;
+const AUTO_IDB_SCREENSHOT_CAPTURE_TIMEOUT_MS = 5_000;
+
+/**
+ * Captures one simulator screenshot through the bundled `idb_companion`, writing the PNG the
+ * companion encoded to `outPath`. Under `auto`, every answer short of a written file is
+ * `undefined`, never an error, so the `simctl` capture follows: a disabled or unavailable
+ * companion, an empty image, a failed call, or a capture family the circuit breaker marked
+ * degraded. An explicit `idb` selection surfaces the typed failure instead (ADR 0042). A simulator
+ * reached through a scoped (remote) tool provider never starts a local companion. A canceled
+ * request always throws, whatever the backend.
+ */
+export async function captureSimulatorScreenshotWithIdb(
+  device: DeviceInfo,
+  outPath: string,
+  options: { env: Readonly<EnvMap>; signal?: AbortSignal },
+): Promise<{ screenScale?: number } | undefined> {
+  // A canceled request starts no capture at all: the `simctl` capture does not read the signal.
+  // This runs before the backend check, so `auto`, `idb`, and `xctest` all refuse it alike.
+  if (options.signal?.aborted) throw canceledCaptureError(options.signal);
+  const backend = readIosSimulatorBackend(options.env);
+  if (!isLocalIdbEligibleSimulator(device) || backend === 'xctest') return undefined;
+  if (hasScopedAppleToolProvider()) return undefined;
+  const auto = backend === 'auto';
+  let controller: SimulatorNativeController | undefined;
+  try {
+    const [{ getSharedSimulatorNativeController }, { IDB_SCREENSHOT_FORMATS }] = await Promise.all([
+      import('../simulator-native/index.ts'),
+      import('../simulator-native/idb-proto.ts'),
+    ]);
+    controller = getSharedSimulatorNativeController(options.env);
+    if (controller.isOperationFamilyDegraded(device.id, 'screenshot')) return undefined;
+    const client = await controller.tryGetClient(device, {
+      signal: options.signal,
+      ...(auto ? { timeoutMs: AUTO_IDB_SCREENSHOT_CONNECT_TIMEOUT_MS } : {}),
+    });
+    if (!client) return undefined;
+    const response = await client.screenshot(
+      { format: IDB_SCREENSHOT_FORMATS.PNG },
+      {
+        signal: options.signal,
+        ...(auto ? { timeoutMs: AUTO_IDB_SCREENSHOT_CAPTURE_TIMEOUT_MS } : {}),
+      },
+    );
+    const imageData = response.imageData;
+    if (!imageData || imageData.length === 0) {
+      if (backend === 'idb') throw emptyIdbScreenshotError(device);
+      return undefined;
+    }
+    controller.recordOperationSuccess(device.id, 'screenshot');
+    await ensureHostDirectory(path.dirname(outPath));
+    await writeHostBinaryFile(outPath, imageData);
+    const screenScale = response.screenScale;
+    return { screenScale: screenScale !== undefined && screenScale > 0 ? screenScale : undefined };
+  } catch (error) {
+    if (isRequestCanceledError(error) || options.signal?.aborted) throw error;
+    controller?.recordOperationFailure(device.id, 'screenshot', error);
+    if (backend === 'idb') throw error;
+    emitDiagnostic({
+      level: 'debug',
+      phase: 'ios_simulator_native_screenshot_fallback',
+      data: { deviceId: device.id, error: errorMessage(error) },
+    });
+    return undefined;
+  }
+}
+
+/** The request's own typed cancellation, or a typed one that keeps the abort reason as its cause. */
+function canceledCaptureError(signal: AbortSignal): unknown {
+  const reason: unknown = signal.reason;
+  return isRequestCanceledError(reason) ? reason : createRequestCanceledError(undefined, reason);
+}
+
+function emptyIdbScreenshotError(device: DeviceInfo): AppError {
+  return new AppError('COMMAND_FAILED', 'idb_companion returned an empty screenshot.', {
+    reason: SIMULATOR_NATIVE_REASONS.protocolError.reason,
+    dispatched: 'no',
+    deviceId: device.id,
+    hint: 'Retake the screenshot, or unset AGENT_DEVICE_IOS_SIMULATOR_BACKEND to allow the simctl capture.',
   });
 }
 

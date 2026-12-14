@@ -2,6 +2,7 @@ import { execFailureDetails } from '@agent-device/host-kit/command';
 import { AppError, type ReasonTable } from '@agent-device/kernel/errors';
 import type { ScreenRecordingBackgroundProcess } from '@agent-device/contracts/screen-recording-runtime-host';
 import type { DeviceInfo } from '@agent-device/kernel/device';
+import type { EnvMap } from '@agent-device/kernel/source-value';
 import {
   startAppleHostRecorder,
   type AppleHostRecorderExit,
@@ -9,19 +10,26 @@ import {
 
 const READY_TIMEOUT_MS = 15_000;
 
+/**
+ * Starts one `simctl recordVideo` recording of `device`. The host recorder publishes the durable
+ * process identity (`markers`) the recording runtime needs to stop and recover the recorder, so
+ * every simulator recording goes through it. `env` is accepted for callers that pass the host
+ * environment; no native recorder reads it yet.
+ */
 export async function startAppleSimulatorRecording(
   device: DeviceInfo,
   outputPath: string,
   signal?: AbortSignal,
+  _env?: Readonly<EnvMap>,
 ): Promise<ScreenRecordingBackgroundProcess> {
   const { resolveAppleSimulatorScreenRecordingTransport } =
     await import('./platform-runtime-screen-recording-apple-transport.ts');
+  const transport = resolveAppleSimulatorScreenRecordingTransport();
   return await startAppleHostRecorder(
     {
       label: 'simctl recordVideo',
       readyTimeoutMs: READY_TIMEOUT_MS,
-      start: () =>
-        resolveAppleSimulatorScreenRecordingTransport().start({ device, outputPath, signal }),
+      start: () => transport.start({ device, outputPath, signal }),
       startError: simulatorStartError,
     },
     outputPath,

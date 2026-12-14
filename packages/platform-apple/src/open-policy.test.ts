@@ -2,9 +2,12 @@ import { expect, test } from 'vitest';
 import type {
   LaunchConfirmationOutcome,
   LaunchConfirmationProbeFailure,
+  OpenApplicationInput,
 } from '@agent-device/contracts/application-lifecycle-runtime';
+import type { RuntimeOperationName } from '@agent-device/contracts/runtime-operation-names';
+import type { DeviceInfo } from '@agent-device/kernel/device';
 import type { LaunchConfirmationAttempt } from './launch-confirmation.ts';
-import { applyAttemptReport } from './open-policy.ts';
+import { applyAttemptReport, resolveRunnerPrewarmPolicy } from './open-policy.ts';
 
 type Report = Readonly<{
   report?: LaunchConfirmationOutcome;
@@ -110,3 +113,57 @@ test.each(heldCases)(
     expect(applyAttemptReport(previous, attempt)).toEqual(expected);
   },
 );
+
+const SIMULATOR: DeviceInfo = {
+  platform: 'apple',
+  appleOs: 'ios',
+  id: 'SIM-UDID-1',
+  name: 'iPhone 16',
+  kind: 'simulator',
+  target: 'mobile',
+  booted: true,
+};
+
+function openInput(plannedOperations: readonly RuntimeOperationName[]): OpenApplicationInput {
+  return {
+    surface: 'app',
+    positionals: ['com.example.app'],
+    appBundleId: 'com.example.app',
+    execution: { plannedOperations },
+  } as unknown as OpenApplicationInput;
+}
+
+test('a native plan asks for no runner when the companion can serve input', () => {
+  const policy = resolveRunnerPrewarmPolicy(
+    SIMULATOR,
+    openInput(['captureSnapshot', 'tapPoint', 'typeText']),
+    true,
+    true,
+  );
+
+  expect(policy.runnerDemand).toBe('none');
+  expect(policy.shouldPrewarmRunner).toBe(false);
+});
+
+test('the same plan still prepares the runner when no companion is available', () => {
+  const policy = resolveRunnerPrewarmPolicy(
+    SIMULATOR,
+    openInput(['captureSnapshot', 'tapPoint', 'typeText']),
+    true,
+    false,
+  );
+
+  expect(policy.runnerDemand).toBe('required');
+  expect(policy.shouldPrewarmRunner).toBe(true);
+});
+
+test('a fill keeps the runner even when the companion can serve input', () => {
+  const policy = resolveRunnerPrewarmPolicy(
+    SIMULATOR,
+    openInput(['captureSnapshot', 'fillPoint']),
+    true,
+    true,
+  );
+
+  expect(policy.runnerDemand).toBe('required');
+});

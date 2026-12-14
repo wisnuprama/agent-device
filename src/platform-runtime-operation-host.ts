@@ -120,7 +120,7 @@ export function createPlatformRuntimeHost(options: {
     }),
     deviceReadiness: Object.freeze({
       applePhysical: createApplePhysicalReadinessHost(),
-      appleAutomation: createAppleAutomationKeepHotHost(),
+      appleAutomation: createAppleAutomationKeepHotHost(env),
       androidEmulator: createAndroidEmulatorHost(process.platform, options.assertShutdownAllowed),
     }),
     deviceShutdown: createDeviceShutdownRuntimeHost(

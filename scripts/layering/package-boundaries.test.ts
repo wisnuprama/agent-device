@@ -660,6 +660,7 @@ test('the real tree parses, declares, and passes R11', () => {
     '@agent-device/platform-apple/simctl',
     '@agent-device/platform-apple/simulator',
     '@agent-device/platform-apple/simulator-boot',
+    '@agent-device/platform-apple/simulator-native',
     '@agent-device/platform-apple/snapshot-source',
     '@agent-device/platform-apple/tool-provider',
   ]);

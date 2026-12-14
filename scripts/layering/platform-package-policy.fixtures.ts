@@ -85,6 +85,7 @@ function familyDeclarations(): PlatformPackageDeclaration[] {
             '@agent-device/platform-apple/snapshot-source',
             '@agent-device/platform-apple/simulator',
             '@agent-device/platform-apple/simulator-boot',
+            '@agent-device/platform-apple/simulator-native',
             '@agent-device/platform-apple/tool-provider',
           ]
         : family === 'android'

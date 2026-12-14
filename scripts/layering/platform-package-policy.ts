@@ -116,6 +116,7 @@ const MECHANICS_FACET_SUBPATHS: Readonly<Partial<Record<PlatformFamily, readonly
     '@agent-device/platform-apple/simctl',
     '@agent-device/platform-apple/simulator',
     '@agent-device/platform-apple/simulator-boot',
+    '@agent-device/platform-apple/simulator-native',
     '@agent-device/platform-apple/tool-provider',
   ],
   android: [ANDROID_HOST_FACET, ANDROID_MECHANICS_FACADE, ANDROID_DEVICE_BOOT_FACADE],
